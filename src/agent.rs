@@ -31,7 +31,7 @@ pub fn agent_argv(agent: AgentKind, permission: Permission, model: Option<&str>)
             }
         }
         AgentKind::Codex => {
-            argv.push("codex".into());
+            argv.extend(["codex".into(), "--no-daemon".into()]);
             match permission {
                 Permission::FullAccess => {
                     argv.push("--dangerously-bypass-approvals-and-sandbox".into())
@@ -366,7 +366,7 @@ mod tests {
             ["claude"]
         );
         let codex = agent_argv(AgentKind::Codex, Permission::AcceptEdits, None);
-        assert_eq!(codex, ["codex", "--full-auto"]);
+        assert_eq!(codex, ["codex", "--no-daemon", "--full-auto"]);
     }
 
     fn outcome(reason: Option<&str>, status: Option<AgentStatus>) -> WaitOutcome {

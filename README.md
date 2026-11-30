@@ -5,6 +5,7 @@ in the spirit of Orca Bots, but running entirely on your own machine on top of h
 (`hc`).
 
 A bot is a folder plus a long-lived, interactive Claude Code or Codex session in an hc terminal.
+Codex bots and workers start with `--no-daemon` so commands use their own hc terminal ID.
 A small Rust daemon brings work to it: from a Herdr panel, on a schedule, or from GitHub and
 Linear. The daemon feeds the work to the bot one turn at a time and collects its answers. The
 bot hands code changes to **workers**, which are agents in their own git worktrees that open PRs
