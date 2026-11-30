@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use crate::app::{App, Turn, terminal_name};
 use crate::store::{NewItem, Status};
-use crate::{config, runner, worker};
+use crate::{backlog, config, runner, worker};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -31,6 +31,11 @@ pub enum Request {
     NeedsYou {
         item: i64,
         question: String,
+    },
+    /// A one-line update on a working item, shown in the panel at once.
+    Progress {
+        item: i64,
+        text: String,
     },
     Done {
         item: i64,
@@ -50,6 +55,9 @@ pub enum Request {
         repo: PathBuf,
         spec: String,
         base: Option<String>,
+        /// The worker opens a draft PR.
+        #[serde(default)]
+        draft: bool,
     },
     WorkerDone {
         name: String,
@@ -69,6 +77,37 @@ pub enum Request {
     Rename {
         bot: String,
         to: String,
+    },
+    /// Queued entries and candidates, next first; `all` adds promoted and dropped ones.
+    BacklogList {
+        bot: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    BacklogAdd {
+        bot: String,
+        title: String,
+        #[serde(default)]
+        body: String,
+        url: Option<String>,
+        rank: Option<i64>,
+    },
+    BacklogKeep {
+        id: i64,
+        reason: Option<String>,
+    },
+    BacklogDrop {
+        id: i64,
+        reason: Option<String>,
+    },
+    BacklogRank {
+        id: i64,
+        rank: i64,
+    },
+    /// Refreshes a bot's backlog from GitHub now, then triages and takes entries as a
+    /// heartbeat would.
+    BacklogSync {
+        bot: String,
     },
 }
 
@@ -187,16 +226,19 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
         Request::NeedsYou { item, question } => {
             Ok(serde_json::to_value(app.store().ask(item, &question)?)?)
         }
-        Request::Done { item } => Ok(serde_json::to_value(app.store().transition(
-            item,
-            Status::Done,
-            "by hand",
-        )?)?),
-        Request::Cancel { item } => Ok(serde_json::to_value(app.store().transition(
-            item,
-            Status::Canceled,
-            "by hand",
-        )?)?),
+        Request::Progress { item, text } => {
+            Ok(serde_json::to_value(app.store().progress(item, &text)?)?)
+        }
+        Request::Done { item } => {
+            let item = app.store().transition(item, Status::Done, "by hand")?;
+            backlog::promote_if_idle(app, &item.bot);
+            Ok(serde_json::to_value(item)?)
+        }
+        Request::Cancel { item } => {
+            let item = app.store().transition(item, Status::Canceled, "by hand")?;
+            backlog::promote_if_idle(app, &item.bot);
+            Ok(serde_json::to_value(item)?)
+        }
         Request::Pause { bot } => {
             app.store().set_paused(&bot, true)?;
             // Stop the current turn too; its item goes to needs_you when the turn returns.
@@ -206,6 +248,7 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
         Request::Resume { bot } => {
             app.store().set_paused(&bot, false)?;
             runner::requeue_planned(app, &bot);
+            backlog::promote_if_idle(app, &bot);
             Ok(json!({ "resumed": bot }))
         }
         Request::Reload => {
@@ -217,6 +260,7 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
             repo,
             spec,
             base,
+            draft,
         } => {
             let w = worker::start(
                 app,
@@ -225,6 +269,7 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
                     repo,
                     spec,
                     base,
+                    draft,
                 },
             )
             .await?;
@@ -240,7 +285,51 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
         }
         Request::Remove { bot, force } => remove_bot(app, &bot, force).await,
         Request::Rename { bot, to } => rename_bot(app, &bot, &to).await,
+        Request::BacklogList { bot, all } => Ok(serde_json::to_value(
+            app.store().backlog(bot.as_deref(), !all)?,
+        )?),
+        Request::BacklogAdd {
+            bot,
+            title,
+            body,
+            url,
+            rank,
+        } => {
+            backlog_bot(app, &bot)?;
+            anyhow::ensure!(!title.trim().is_empty(), "a backlog entry needs a title");
+            let entry = app
+                .store()
+                .add_backlog(&bot, &title, &body, url.as_deref(), rank)?;
+            backlog::promote_if_idle(app, &bot);
+            Ok(serde_json::to_value(entry)?)
+        }
+        Request::BacklogKeep { id, reason } => {
+            let entry = app.store().decide_backlog(id, true, reason.as_deref())?;
+            backlog::promote_if_idle(app, &entry.bot);
+            Ok(serde_json::to_value(entry)?)
+        }
+        Request::BacklogDrop { id, reason } => Ok(serde_json::to_value(
+            app.store().decide_backlog(id, false, reason.as_deref())?,
+        )?),
+        Request::BacklogRank { id, rank } => {
+            Ok(serde_json::to_value(app.store().rank_backlog(id, rank)?)?)
+        }
+        Request::BacklogSync { bot } => {
+            let bot = backlog_bot(app, &bot)?;
+            let report = backlog::refresh(app, &bot).await?;
+            Ok(serde_json::to_value(report)?)
+        }
     }
+}
+
+/// A loaded bot with a `[backlog]`: entries for any other bot would never be picked up.
+fn backlog_bot(app: &App, bot: &str) -> anyhow::Result<config::BotConfig> {
+    let cfg = app.bot(bot).with_context(|| format!("no bot `{bot}`"))?;
+    anyhow::ensure!(
+        cfg.backlog.is_some(),
+        "{bot} has no [backlog] in its bot.toml, so it would never pick entries up"
+    );
+    Ok(cfg)
 }
 
 async fn rename_bot(app: &Arc<App>, bot: &str, to: &str) -> anyhow::Result<Value> {

@@ -27,15 +27,25 @@ impl Daemon {
     }
 
     fn start_with(tmp: &Path, extra_config: &str) -> Self {
+        // `gh = "false"`: triggers fail fast and quietly; these tests are about chat and schedules.
+        Self::start_with_gh(tmp, "false", extra_config)
+    }
+
+    /// With tests/fake-gh.sh as `gh`, serving the issues in `<tmp>/gh-state`.
+    fn start_with_fake_gh(tmp: &Path) -> Self {
+        let gh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-gh.sh");
+        Self::start_with_gh(tmp, gh.to_str().unwrap(), "")
+    }
+
+    fn start_with_gh(tmp: &Path, gh: &str, extra_config: &str) -> Self {
         let root = tmp.join("home");
         let fake = tmp.join("hc-state");
         std::fs::create_dir_all(&root).unwrap();
         let hc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-hc.sh");
-        // `gh = "false"`: triggers fail fast and quietly; this test is about chat and schedules.
         std::fs::write(
             root.join("config.toml"),
             format!(
-                "hc = \"{}\"\ngh = \"false\"\npoll_seconds = 3600\n{extra_config}",
+                "hc = \"{}\"\ngh = \"{gh}\"\npoll_seconds = 3600\n{extra_config}",
                 hc.display()
             ),
         )
@@ -44,6 +54,7 @@ impl Daemon {
             .arg("daemon")
             .env("HERDR_BOTS_HOME", &root)
             .env("FAKE_HC_DIR", &fake)
+            .env("FAKE_GH_DIR", tmp.join("gh-state"))
             .env("HERDR_BOTS_BIN", BIN)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -411,4 +422,171 @@ fn rename_keeps_pause_and_does_not_inherit_a_deleted_bot() {
     // Resumed under the new name, the item runs.
     d.cli(&["resume", "newer"]).unwrap();
     d.until("item done", || d.item(id)["status"] == "done");
+}
+
+fn issue(n: u32, body: &str, labels: &[&str]) -> Value {
+    serde_json::json!({
+        "number": n,
+        "title": format!("problem {n}"),
+        "url": format!("https://github.com/o/r/issues/{n}"),
+        "body": body,
+        // A teammate opened them: the backlog doesn't check the allow list.
+        "author": { "login": "alice" },
+        "repository": { "name": "r", "nameWithOwner": "o/r" },
+        "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
+        "updatedAt": format!("2026-11-{:02}T00:00:00Z", n),
+    })
+}
+
+fn write_issues(tmp: &Path, file: &str, issues: &[Value]) {
+    let dir = tmp.join("gh-state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), serde_json::to_string(issues).unwrap()).unwrap();
+}
+
+impl Daemon {
+    fn backlog(&self) -> Vec<Value> {
+        serde_json::from_str::<Value>(&self.cli(&["backlog", "list", "--all", "--json"]).unwrap())
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn entry(&self, external_id: &str) -> Value {
+        self.backlog()
+            .into_iter()
+            .find(|e| e["external_id"] == external_id)
+            .unwrap_or(Value::Null)
+    }
+
+    fn items_of(&self, source: &str) -> Vec<Value> {
+        self.status()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["source"] == source)
+            .cloned()
+            .collect()
+    }
+}
+
+#[test]
+fn backlog_feeds_an_idle_bot_and_keeps_going_while_plans_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The fake bot asks a question (a plan to approve) for every issue whose text says ASKME.
+    let assigned = [
+        issue(1, "ASKME one", &[]),
+        issue(2, "ASKME two", &["p1"]),
+        issue(3, "ASKME three", &[]),
+        issue(5, "ASKME five", &[]),
+    ];
+    write_issues(tmp.path(), "assigned.json", &assigned);
+    write_issues(
+        tmp.path(),
+        "unassigned.json",
+        &[issue(4, "maybe mine", &[])],
+    );
+    let d = Daemon::start_with_fake_gh(tmp.path());
+    d.cli(&["new", "fixer"]).unwrap();
+    std::fs::write(
+        d.root.join("bots/fixer/bot.toml"),
+        r#"
+[backlog]
+heartbeat = "every 30m"
+max_working = 1
+max_waiting = 2
+[[backlog.github]]
+kind = "assigned"
+repos = ["o/r"]
+[[backlog.github]]
+kind = "unassigned"
+repos = ["o/r"]
+"#,
+    )
+    .unwrap();
+    d.cli(&["reload"]).unwrap();
+
+    // Filled at once: assigned issues queued (p1 first), the unassigned one a candidate.
+    d.until("backlog filled", || d.backlog().len() == 5);
+    assert_eq!(d.entry("issue:o/r#4")["status"], "candidate");
+    // A triage item lists the candidate; the fake bot answers it.
+    d.until("triage done", || {
+        d.items_of("triage")
+            .first()
+            .is_some_and(|i| i["status"] == "done")
+    });
+    let log = || std::fs::read_to_string(d.fake.join("bot-fixer/log")).unwrap();
+    assert!(log().contains("Issue o/r#4: problem 4"));
+
+    // Then issues one at a time: #2 (p1) asks, so #1 is taken while #2 waits; two waiting
+    // (max_waiting 2) is the limit, so #3 and #5 stay queued.
+    d.until("two plans wait", || {
+        d.items_of("github")
+            .iter()
+            .filter(|i| i["status"] == "needs_you")
+            .count()
+            == 2
+    });
+    let github = d.items_of("github");
+    let titles: Vec<&str> = github
+        .iter()
+        .map(|i| i["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles.len(), 2, "{titles:?}");
+    assert!(
+        titles.contains(&"Issue o/r#2: problem 2") && titles.contains(&"Issue o/r#1: problem 1")
+    );
+    assert_eq!(d.entry("issue:o/r#3")["status"], "queued");
+    assert_eq!(d.entry("issue:o/r#2")["status"], "promoted");
+    // The issue's title and body are fenced; the daemon's note is not.
+    assert!(log().contains("<external>\nIssue o/r#2: problem 2\nopened by alice"));
+    assert!(log().contains("[update] From your backlog (entry #"));
+
+    // #5 closes: the next sync drops it.
+    write_issues(tmp.path(), "assigned.json", &assigned[..3]);
+    let report: Value =
+        serde_json::from_str(&d.cli(&["backlog", "sync", "fixer"]).unwrap()).unwrap();
+    assert_eq!(report["dropped"], 1);
+    let five = d.entry("issue:o/r#5");
+    assert_eq!(five["status"], "dropped");
+    assert!(five["reason"].as_str().unwrap().contains("closed"));
+
+    // I approve #2's plan: it runs again with my answer outside the fence, finishes, and that
+    // makes room for #3 (not #5, which closed).
+    let two = github
+        .iter()
+        .find(|i| i["title"] == "Issue o/r#2: problem 2")
+        .unwrap();
+    let two_id = two["id"].as_i64().unwrap();
+    d.cli(&["ask", "fixer", "go ahead", "--item", &two_id.to_string()])
+        .unwrap();
+    d.until("approved item done", || d.item(two_id)["status"] == "done");
+    assert!(log().contains("</external>\n\n[answer] go ahead"));
+    d.until("#3 taken", || {
+        d.entry("issue:o/r#3")["status"] == "promoted"
+    });
+    assert_eq!(d.entry("issue:o/r#5")["status"], "dropped");
+
+    // Keeping the candidate queues it; the panel's numbers follow.
+    let four = d.entry("issue:o/r#4")["id"].as_i64().unwrap();
+    d.cli(&["backlog", "keep", &four.to_string(), "--reason", "my area"])
+        .unwrap();
+    assert_eq!(d.entry("issue:o/r#4")["status"], "queued");
+    d.until("status.json counts", || {
+        let bot = &d.status()["bots"][0];
+        bot["backlog_queued"] == 1 && bot["backlog_candidates"] == 0
+    });
+    let listed: Vec<Value> = d.status()["backlog"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["reason"], "my area");
+    // A bot without [backlog] can't get entries.
+    d.cli(&["new", "plain"]).unwrap();
+    d.until("plain loaded", || {
+        d.status()["bots"].as_array().unwrap().len() == 2
+    });
+    assert!(
+        d.cli(&["backlog", "add", "--bot", "plain", "--title", "x"])
+            .is_err()
+    );
 }

@@ -11,7 +11,10 @@ use crate::config::{BotConfig, DaemonConfig};
 use crate::hc::Hc;
 use crate::paths::Paths;
 use crate::schedule::Schedule;
-use crate::store::{Status, Store};
+use crate::store::{BacklogStatus, Status, Store};
+
+/// How many open backlog entries status.json lists per bot (the counts cover all of them).
+const SNAPSHOT_BACKLOG_PER_BOT: usize = 50;
 
 /// One unit of work for a bot's actor: run a turn on this item, optionally with an update to tell
 /// the bot (a worker finished, the daemon restarted).
@@ -34,6 +37,8 @@ pub struct App {
     /// Pinged on every change; the snapshot writer and the scheduler listen.
     pub changed: Notify,
     pub bots_changed: Notify,
+    /// Wakes the backlog heartbeat (its only listener, so a wake while it is busy is kept).
+    pub backlog_wake: Notify,
     /// GitHub login of whoever `gh` is signed in as (the default allow list).
     pub me: RwLock<Option<String>>,
 }
@@ -52,6 +57,7 @@ impl App {
             actors: Mutex::default(),
             changed: Notify::new(),
             bots_changed: Notify::new(),
+            backlog_wake: Notify::new(),
             me: RwLock::default(),
         })
     }
@@ -90,6 +96,7 @@ impl App {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = errors;
         self.bots_changed.notify_waiters();
+        self.backlog_wake.notify_one();
         self.changed.notify_one();
     }
 
@@ -150,6 +157,7 @@ impl App {
         let store = self.store();
         let items = store.recent_items(30).unwrap_or_default();
         let workers = store.workers(false, 30).unwrap_or_default();
+        let open_backlog = store.backlog(None, true).unwrap_or_default();
         let bots: Vec<Value> = self
             .bots()
             .iter()
@@ -165,6 +173,9 @@ impl App {
                     "planned"
                 } else {
                     "idle"
+                };
+                let in_backlog = |s: BacklogStatus| {
+                    open_backlog.iter().filter(|e| e.bot == b.id && e.status == s).count()
                 };
                 let schedule: Vec<Value> = b
                     .schedule
@@ -188,6 +199,9 @@ impl App {
                     "schedule": schedule,
                     "github": b.github.is_some(),
                     "linear": b.linear.is_some(),
+                    "backlog": b.backlog.is_some(),
+                    "backlog_queued": in_backlog(BacklogStatus::Queued),
+                    "backlog_candidates": in_backlog(BacklogStatus::Candidate),
                 })
             })
             .collect();
@@ -204,6 +218,7 @@ impl App {
             "bot_errors": errors,
             "items": items,
             "workers": workers,
+            "backlog": snapshot_backlog(&open_backlog),
         })
     }
 
@@ -214,6 +229,31 @@ impl App {
         std::fs::write(&tmp, serde_json::to_vec_pretty(&self.snapshot())?)?;
         std::fs::rename(tmp, path)
     }
+}
+
+/// The panel's view of open backlog entries: no bodies, at most a few dozen per bot.
+fn snapshot_backlog(entries: &[crate::store::BacklogEntry]) -> Vec<Value> {
+    let mut per_bot: HashMap<&str, usize> = HashMap::new();
+    entries
+        .iter()
+        .filter(|e| {
+            let n = per_bot.entry(e.bot.as_str()).or_default();
+            *n += 1;
+            *n <= SNAPSHOT_BACKLOG_PER_BOT
+        })
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "bot": e.bot,
+                "status": e.status,
+                "origin": e.origin,
+                "rank": e.rank,
+                "title": e.title,
+                "url": e.url,
+                "reason": e.reason,
+            })
+        })
+        .collect()
 }
 
 pub fn terminal_name(bot: &str) -> String {

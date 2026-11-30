@@ -16,6 +16,8 @@ pub struct StartRequest {
     pub repo: PathBuf,
     pub spec: String,
     pub base: Option<String>,
+    /// Open the PR as a draft.
+    pub draft: bool,
 }
 
 /// Makes the worktree and records the worker, then starts its agent in the background.
@@ -69,7 +71,7 @@ pub async fn start(app: &Arc<App>, req: StartRequest) -> anyhow::Result<Worker> 
     info!(worker = name, item = item.id, "worker started");
 
     let argv = agent_argv(bot.agent, bot.permission, bot.model.as_deref());
-    let spec = worker_message(&req.spec, &branch, &name, &app.exe);
+    let spec = worker_message(&req.spec, item.id, &branch, &name, &app.exe, req.draft);
     let app = Arc::clone(app);
     let w = worker.clone();
     tokio::spawn(async move {
@@ -278,12 +280,25 @@ async fn remove_worktree_if_clean(repo: &Path, worktree: &Path) -> WorktreeClean
     }
 }
 
-fn worker_message(spec: &str, branch: &str, name: &str, exe: &Path) -> String {
+fn worker_message(
+    spec: &str,
+    item: i64,
+    branch: &str,
+    name: &str,
+    exe: &Path,
+    draft: bool,
+) -> String {
     let exe = exe.display();
+    let (pr, create) = if draft {
+        ("a draft PR", "gh pr create --draft")
+    } else {
+        ("a PR", "gh pr create")
+    };
     format!(
         "{spec}\n\n[herdr-bots worker {name}] Rules: work only in this worktree (branch `{branch}`). \
-         Verify your change (build/tests). Commit, push this branch, and open a PR with `gh pr create`. \
-         Never push to main/master or force-push. When done (or stuck), run \
+         Verify your change (build/tests). Commit, push this branch, and open {pr} with `{create}`. \
+         Never push to main/master or force-push. On a long job, post a one-line update now and then \
+         with `{exe} progress {item} \"<what you are on>\"`. When done (or stuck), run \
          `{exe} worker-done {name} --pr <url or -> --summary \"<what you did, what's left>\"` and end your turn."
     )
 }
@@ -335,10 +350,28 @@ mod tests {
 
     #[test]
     fn message_has_branch_and_report_command() {
-        let m = worker_message("Fix it", "bot/a-1-1", "w1-1", Path::new("/bin/herdr-bots"));
+        let m = worker_message(
+            "Fix it",
+            1,
+            "bot/a-1-1",
+            "w1-1",
+            Path::new("/bin/herdr-bots"),
+            false,
+        );
         assert!(m.starts_with("Fix it"));
         assert!(m.contains("`bot/a-1-1`"));
         assert!(m.contains("/bin/herdr-bots worker-done w1-1"));
+        assert!(m.contains("open a PR with `gh pr create`"));
+        assert!(m.contains("/bin/herdr-bots progress 1 \"<what you are on>\""));
+        let draft = worker_message(
+            "Fix it",
+            1,
+            "bot/a-1-1",
+            "w1-1",
+            Path::new("/bin/herdr-bots"),
+            true,
+        );
+        assert!(draft.contains("open a draft PR with `gh pr create --draft`"));
     }
 
     const AS_TESTER: [&str; 4] = ["-c", "user.email=t@t", "-c", "user.name=t"];

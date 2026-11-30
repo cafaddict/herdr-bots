@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use crate::agent::{Readiness, TurnEnd, agent_argv, drive_turn, ensure_agent};
 use crate::app::{App, Turn, terminal_name};
 use crate::store::{Item, Status};
-use crate::templates;
+use crate::{backlog, templates};
 
 /// Starts the bot's actor if it has none, and queues its planned items.
 pub fn ensure_actor(app: &Arc<App>, bot: &str) {
@@ -52,6 +52,8 @@ async fn actor(app: Arc<App>, bot: String, mut rx: mpsc::UnboundedReceiver<Turn>
                 );
             }
         }
+        // The turn may have made room (done, or now waiting on me): take the next backlog entry.
+        backlog::promote_if_idle(&app, &bot);
         app.changed.notify_one();
     }
 }
@@ -92,10 +94,11 @@ async fn run_turn(app: &App, bot_id: &str, turn: &Turn) -> anyhow::Result<()> {
 
     let outbox = app.paths.outbox(bot_id, item.id);
     let _ = std::fs::remove_file(&outbox); // only this turn's answer counts
+    let answers = app.store().answers(item.id)?;
     let end = drive_turn(
         &app.hc,
         &name,
-        &templates::turn_message(&item, turn.note.as_deref()),
+        &templates::turn_message(&item, &answers, turn.note.as_deref()),
     )
     .await?;
     finish_turn(app, &item, &name, &end, &outbox).await

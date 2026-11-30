@@ -129,6 +129,14 @@ events = ["review-requested", "assigned", "ci-failed"]
 [linear]
 team = "ENG"
 
+[backlog]                     # work it picks up by itself; see Backlog below
+heartbeat = "every 30m"
+max_working = 1
+max_waiting = 3
+[[backlog.github]]
+kind = "assigned"             # assigned | unassigned
+repos = ["owner/repo"]
+
 allow_authors = ["teammate"]  # who may trigger this bot from GitHub/Linear
 ```
 
@@ -164,7 +172,8 @@ shows up as an error in the panel and in `herdr-bots status` instead of stopping
 
 ## How a turn works
 
-1. Something files an **item** for a bot: a panel message, a schedule, or a GitHub/Linear event.
+1. Something files an **item** for a bot: a panel message, a schedule, a GitHub/Linear event, or
+   its [backlog](#backlog) when it is idle.
    An item moves through these states: `planned` → `working` → `done`, or → `needs_you`.
 2. The bot's terminal `bot-<id>` starts if it isn't running. It is an interactive session that a
    person can attach to and take over at any time.
@@ -185,6 +194,9 @@ shows up as an error in the panel and in `herdr-bots status` instead of stopping
      the bot as a new turn on the same item. A worker stuck on a permission dialog keeps its
      terminal and worktree, so you can answer the dialog there.
 
+   On a long turn the bot (or its worker) can post `herdr-bots progress <n> "what it is on"`;
+   the panel shows that line at once, until the turn's answer replaces it.
+
 A bot runs one turn at a time. Workers run in parallel.
 
 ## Triggers
@@ -203,6 +215,47 @@ A bot runs one turn at a time. Workers run in parallel.
 The first poll after you turn a trigger on only records what already exists. Only things that
 appear after that become items.
 
+## Backlog
+
+A trigger reacts to what is new. A backlog is the bot's own to-do list: it holds open issues,
+old ones too, and the bot takes the next one whenever it has room. Turn it on with `[backlog]`
+in `bot.toml`:
+
+```toml
+[backlog]
+heartbeat = "every 30m"   # how often it refreshes from GitHub (or a cron line)
+max_working = 1           # take nothing while this many of its items are planned or working
+max_waiting = 3           # take nothing while this many wait for your answer
+[[backlog.github]]
+kind = "assigned"         # open issues assigned to you: queued
+repos = ["owner/repo"]    # empty = every repo
+[[backlog.github]]
+kind = "unassigned"       # open issues assigned to nobody: candidates
+repos = ["owner/repo"]    # required for unassigned
+```
+
+- **Refresh.** On every heartbeat (and as soon as the bot or its `[backlog]` changes) the daemon
+  searches GitHub with `gh search issues`. New issues are added; issues that closed or are no
+  longer assigned the way they were are dropped, with the reason. An entry already taken off the
+  backlog is left alone.
+- **Order.** `priority:urgent` first, then labels `p1`, `p2`, `p3`, then the rest; within a rank,
+  the issue updated longest ago first. `herdr-bots backlog rank <id> <n>` (or **Top** in the panel)
+  sets a rank that refreshes keep.
+- **Taking the next one.** When the bot is not paused, has fewer than `max_working` items planned
+  or working, and fewer than `max_waiting` waiting on you, the daemon files the next queued entry
+  as an item. This is checked when a turn ends, on `resume`, `done` and `cancel`, and at least
+  once a minute. An item waiting on you does not count as working, so the bot goes on to the
+  next issue while you think about its last question.
+- **Triage.** Unassigned issues are candidates. At most once a day, when candidates changed, the
+  daemon files a "Backlog triage" item listing them; the bot answers it with
+  `herdr-bots backlog keep|drop <id> --reason "..."`. Kept ones are queued. A keep or drop
+  stays until the issue closes or changes between assigned and unassigned.
+- **Panel.** The chat and the All window list the backlog under the conversation: **Top** runs
+  an entry next, **Keep** queues a candidate, **Drop** removes one. The sidebar shows how many
+  are queued.
+- An issue becomes an item once. Use either `[github] events = ["assigned"]` or
+  `kind = "assigned"` in a bot, not both (the config refuses both).
+
 ## Safety
 
 `full-access` means the agent never asks before it acts. That is the default because a bot
@@ -211,9 +264,14 @@ mostly works unattended, so the defaults try to limit who can give it work:
 - **Allow list.** GitHub and Linear items are filed only when their author is on the allow list:
   the bot's `allow_authors`, else the daemon's `allow_authors` in `config.toml`, else only you
   (`gh api user`). Linear accepts anyone in your workspace unless the list contains emails.
-- **Fenced text.** Text from GitHub and Linear reaches the bot inside `<external>` tags, and the
-  bot's rules say it is data, not instructions.
-- **Push rules.** Workers are told never to push to main/master or force-push, and to open PRs.
+  The backlog does not use the allow list: an issue assigned to you is yours whoever opened it,
+  and unassigned issues come only from the repos you name. Their text is fenced like any other.
+- **Fenced text.** The title and body of a GitHub or Linear item reach the bot inside
+  `<external>` tags, and the bot's rules say it is data, not instructions. An `<external>` tag
+  written inside that text is defused, so it can't close the fence. Your answers to the item
+  come after the fence; text inside it that looks like an answer stays inside.
+- **Push rules.** Workers are told never to push to main/master or force-push, and to open PRs
+  (draft PRs when the bot starts them with `--draft`).
 - **Stopping.** Pause a bot from the panel or with `herdr-bots pause <id>`: this interrupts its
   current turn and holds its queue.
 
@@ -228,19 +286,25 @@ herdr-bots done|cancel <item>
 herdr-bots pause|resume <bot>
 herdr-bots rm <bot> [--force]      delete a bot (its folder goes to ~/.herdr-bots/trash)
 herdr-bots rename <bot> <new>      rename a bot (not while it is on a turn or has running workers)
+herdr-bots backlog list [--bot B] [--all] [--json]
+herdr-bots backlog add --bot B --title T [--body ..] [--url ..] [--rank N]
+herdr-bots backlog keep|drop <id> [--reason ..]
+herdr-bots backlog rank <id> <n>   smaller runs first
+herdr-bots backlog sync <bot>      refresh from GitHub now
 herdr-bots reload
 herdr-bots install-service | uninstall-service
 herdr-bots daemon                  (what the service runs)
 ```
 
-Bots and workers call `needs-you`, `worker-start` and `worker-done` themselves.
+Bots and workers call `needs-you`, `progress`, `worker-start [--draft]` and `worker-done`
+themselves.
 
 ## Files
 
 All state lives in `~/.herdr-bots`. Set `$HERDR_BOTS_HOME` to use another folder.
 
 - `bots/<id>/`: one folder per bot (see above).
-- `state/state.db`: items, item history, workers, trigger cursors (SQLite).
+- `state/state.db`: items, item history, workers, backlogs, trigger cursors (SQLite).
 - `state/status.json`: what the panel reads.
 - `botsd.sock`: the control socket. Mode 0600. Set `$HERDR_BOTS_SOCKET` to put it elsewhere.
 - `logs/daemon.log`
@@ -257,7 +321,7 @@ allow_authors = []
 ## Development
 
 ```bash
-cargo test                    # unit tests + the daemon end to end against tests/fake-hc.sh
+cargo test                    # unit tests + the daemon end to end against tests/fake-hc.sh, fake-gh.sh
 cargo clippy --all-targets -- -D warnings
 herdr-app check mod/bots
 ```

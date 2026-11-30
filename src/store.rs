@@ -103,6 +103,125 @@ pub struct NewItem<'a> {
     pub url: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogStatus {
+    /// Found, not picked yet: the bot keeps or drops it at triage.
+    Candidate,
+    /// Waiting its turn.
+    Queued,
+    /// Taken off the backlog; `item_id` is the item it became.
+    Promoted,
+    Dropped,
+}
+
+impl BacklogStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BacklogStatus::Candidate => "candidate",
+            BacklogStatus::Queued => "queued",
+            BacklogStatus::Promoted => "promoted",
+            BacklogStatus::Dropped => "dropped",
+        }
+    }
+
+    fn parse(s: &str) -> rusqlite::Result<Self> {
+        Ok(match s {
+            "candidate" => BacklogStatus::Candidate,
+            "queued" => BacklogStatus::Queued,
+            "promoted" => BacklogStatus::Promoted,
+            "dropped" => BacklogStatus::Dropped,
+            other => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    format!("unknown backlog status {other}").into(),
+                ));
+            }
+        })
+    }
+}
+
+/// What filed a backlog entry. Sync only touches entries it filed itself.
+pub const ORIGIN_ASSIGNED: &str = "assigned";
+pub const ORIGIN_UNASSIGNED: &str = "unassigned";
+pub const ORIGIN_MANUAL: &str = "manual";
+
+/// The rank of an entry nobody ranked: after p1-p3, see `triggers::github::label_rank`.
+pub const DEFAULT_RANK: i64 = 4;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BacklogEntry {
+    pub id: i64,
+    pub bot: String,
+    pub source: String,
+    pub external_id: String,
+    pub origin: String,
+    pub title: String,
+    pub body: String,
+    pub url: Option<String>,
+    /// Smaller runs first.
+    pub rank: i64,
+    /// Set with `backlog rank`: sync no longer changes it.
+    pub rank_set: bool,
+    /// Second sort key: the issue's last update (ms), or when the entry was added.
+    pub sort_at: i64,
+    pub status: BacklogStatus,
+    pub reason: Option<String>,
+    /// Kept or dropped with `backlog keep|drop`: sync doesn't undo that.
+    pub decided: bool,
+    pub item_id: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl BacklogEntry {
+    /// The item this entry becomes: GitHub issues stay `github` (fenced, deduped per issue).
+    fn item_source(&self) -> &str {
+        if self.source == "github" {
+            "github"
+        } else {
+            "backlog"
+        }
+    }
+
+    fn item_external_id(&self) -> String {
+        if self.source == "github" {
+            self.external_id.clone()
+        } else {
+            format!("backlog:{}", self.id)
+        }
+    }
+}
+
+/// One open issue a backlog sync found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogHit {
+    /// `issue:o/r#N`
+    pub external_id: String,
+    /// [`ORIGIN_ASSIGNED`] or [`ORIGIN_UNASSIGNED`].
+    pub origin: &'static str,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub rank: i64,
+    pub sort_at: i64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SyncReport {
+    pub added: usize,
+    pub reopened: usize,
+    pub dropped: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OpenCounts {
+    pub planned: usize,
+    pub working: usize,
+    pub needs_you: usize,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
@@ -115,6 +234,16 @@ pub enum StoreError {
         from: &'static str,
         to: &'static str,
     },
+    #[error("item {id} is {status}; progress is only for an item being worked on")]
+    NotWorking { id: i64, status: &'static str },
+    #[error("backlog entry {0} not found")]
+    BacklogNotFound(i64),
+    #[error("backlog entry {id} is {status}; it can't be {action}")]
+    BacklogState {
+        id: i64,
+        status: &'static str,
+        action: &'static str,
+    },
 }
 
 pub struct Store {
@@ -125,7 +254,7 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS items (
     id          INTEGER PRIMARY KEY,
     bot         TEXT NOT NULL,
-    source      TEXT NOT NULL,             -- chat | schedule | github | linear
+    source      TEXT NOT NULL,             -- chat | schedule | github | linear | backlog | triage
     external_id TEXT,
     title       TEXT NOT NULL,
     body        TEXT NOT NULL,
@@ -171,9 +300,69 @@ CREATE TABLE IF NOT EXISTS cursors (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS backlog (
+    id          INTEGER PRIMARY KEY,
+    bot         TEXT NOT NULL,
+    source      TEXT NOT NULL,             -- github | manual
+    external_id TEXT NOT NULL,             -- issue:o/r#N | manual:<ms>
+    origin      TEXT NOT NULL,             -- assigned | unassigned | manual
+    title       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    url         TEXT,
+    rank        INTEGER NOT NULL,
+    rank_set    INTEGER NOT NULL DEFAULT 0,
+    sort_at     INTEGER NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('candidate','queued','promoted','dropped')),
+    reason      TEXT,
+    decided     INTEGER NOT NULL DEFAULT 0,
+    item_id     INTEGER REFERENCES items (id),
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    UNIQUE (bot, source, external_id)
+);
+CREATE INDEX IF NOT EXISTS backlog_by_bot ON backlog (bot, status, rank, sort_at);
 "#;
 
+const BACKLOG_COLUMNS: &str = "id, bot, source, external_id, origin, title, body, url, rank, rank_set, sort_at, status, reason, decided, item_id, created_at, updated_at";
+
+/// Backlog order: what runs next first.
+const BACKLOG_ORDER: &str = "CASE status WHEN 'queued' THEN 0 WHEN 'candidate' THEN 1 WHEN 'promoted' THEN 2 ELSE 3 END, rank, sort_at, id";
+
+fn row_to_backlog(row: &rusqlite::Row<'_>) -> rusqlite::Result<BacklogEntry> {
+    Ok(BacklogEntry {
+        id: row.get(0)?,
+        bot: row.get(1)?,
+        source: row.get(2)?,
+        external_id: row.get(3)?,
+        origin: row.get(4)?,
+        title: row.get(5)?,
+        body: row.get(6)?,
+        url: row.get(7)?,
+        rank: row.get(8)?,
+        rank_set: row.get::<_, i64>(9)? != 0,
+        sort_at: row.get(10)?,
+        status: BacklogStatus::parse(&row.get::<_, String>(11)?)?,
+        reason: row.get(12)?,
+        decided: row.get::<_, i64>(13)? != 0,
+        item_id: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
+    })
+}
+
+/// Where an issue goes when sync first sees it under `origin`.
+fn default_status(origin: &str) -> BacklogStatus {
+    if origin == ORIGIN_ASSIGNED {
+        BacklogStatus::Queued
+    } else {
+        BacklogStatus::Candidate
+    }
+}
+
 const ITEM_COLUMNS: &str = "id, bot, source, external_id, title, body, url, status, question, reply, created_at, updated_at";
+
+/// How [`Store::answer`] appends an answer to an item's body. The panel splits on it too.
+pub const ANSWER_PREFIX: &str = "\n\n[answer] ";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -198,7 +387,12 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 
 fn retire(tx: &rusqlite::Transaction<'_>, bot: &str, tag: &str) -> Result<(), StoreError> {
     let archived = format!("{bot}~{tag}");
-    for table in ["items", "workers"] {
+    tx.execute(
+        "UPDATE backlog SET status = 'dropped', reason = 'bot removed', updated_at = ?2
+         WHERE bot = ?1 AND status IN ('candidate','queued')",
+        params![bot, now()],
+    )?;
+    for table in ["items", "workers", "backlog"] {
         tx.execute(
             &format!("UPDATE {table} SET bot = ?2 WHERE bot = ?1"),
             params![bot, archived],
@@ -304,14 +498,45 @@ impl Store {
         self.item(id)
     }
 
-    /// My answer to a needs_you item: appended to its body, and back in the queue.
+    /// My answer to a needs_you item: appended to its body, and back in the queue. Also kept as
+    /// its own `answer` event, so a turn can tell my answers from text that only looks like one.
     pub fn answer(&self, id: i64, answer: &str) -> Result<Item, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
         let item = self.transition(id, Status::Planned, answer)?;
-        let body = format!("{}\n\n[answer] {answer}", item.body);
+        let body = format!("{}{ANSWER_PREFIX}{answer}", item.body);
         self.conn.execute(
             "UPDATE items SET body = ?2 WHERE id = ?1",
             params![id, body],
         )?;
+        self.event(id, "answer", answer)?;
+        tx.commit()?;
+        self.item(id)
+    }
+
+    /// My answers to an item, oldest first (those given since answers were recorded as events).
+    pub fn answers(&self, id: i64) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT data FROM item_events WHERE item_id = ?1 AND kind = 'answer' ORDER BY id",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A one-line update from a bot mid-turn, or from its worker: the item's reply until the
+    /// turn's own answer replaces it. Only while the item is working.
+    pub fn progress(&self, id: i64, text: &str) -> Result<Item, StoreError> {
+        let item = self.item(id)?;
+        if item.status != Status::Working {
+            return Err(StoreError::NotWorking {
+                id,
+                status: item.status.as_str(),
+            });
+        }
+        self.conn.execute(
+            "UPDATE items SET reply = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, text, now()],
+        )?;
+        self.event(id, "progress", text)?;
         self.item(id)
     }
 
@@ -465,14 +690,14 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Moves everything the store keeps under one bot id to another: items, workers, pause
-    /// state, seen trigger keys and trigger baselines. One transaction: all of it or none.
+    /// Moves everything the store keeps under one bot id to another: items, workers, backlog,
+    /// pause state, seen trigger keys and trigger baselines. One transaction: all of it or none.
     /// Whatever a deleted bot of the target name left behind is retired first, so the renamed
     /// bot neither collides with it nor inherits it.
     pub fn rename_bot(&self, from: &str, to: &str, tag: &str) -> Result<(), StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         retire(&tx, to, tag)?;
-        for table in ["items", "workers", "bot_state", "seen"] {
+        for table in ["items", "workers", "bot_state", "seen", "backlog"] {
             tx.execute(
                 &format!("UPDATE {table} SET bot = ?2 WHERE bot = ?1"),
                 params![from, to],
@@ -488,13 +713,334 @@ impl Store {
         Ok(())
     }
 
-    /// Frees a deleted bot's id: its pause state, seen trigger keys and baselines go, and its
-    /// history (items, workers) is relabeled `<bot>~<tag>`. A new bot of that name starts clean.
+    /// Frees a deleted bot's id: its pause state, seen trigger keys and baselines go, its open
+    /// backlog entries are dropped, and its history (items, workers, backlog) is relabeled
+    /// `<bot>~<tag>`. A new bot of that name starts clean.
     pub fn retire_bot(&self, bot: &str, tag: &str) -> Result<(), StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         retire(&tx, bot, tag)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// How many of the bot's items are planned, working and waiting on me.
+    pub fn open_counts(&self, bot: &str) -> Result<OpenCounts, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT status, COUNT(*) FROM items WHERE bot = ?1
+             AND status IN ('planned','working','needs_you') GROUP BY status",
+        )?;
+        let mut counts = OpenCounts::default();
+        for row in stmt.query_map([bot], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (status, n) = row?;
+            let n = usize::try_from(n).unwrap_or(0);
+            match status.as_str() {
+                "planned" => counts.planned = n,
+                "working" => counts.working = n,
+                _ => counts.needs_you = n,
+            }
+        }
+        Ok(counts)
+    }
+
+    /// When the bot's newest item from `source` was filed.
+    pub fn last_filed(&self, bot: &str, source: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(created_at) FROM items WHERE bot = ?1 AND source = ?2",
+            params![bot, source],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether the bot has an open item from `source`.
+    pub fn has_open(&self, bot: &str, source: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM items WHERE bot = ?1 AND source = ?2
+             AND status IN ('planned','working','needs_you'))",
+            params![bot, source],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn backlog_entry(&self, id: i64) -> Result<BacklogEntry, StoreError> {
+        self.conn
+            .query_row(
+                &format!("SELECT {BACKLOG_COLUMNS} FROM backlog WHERE id = ?1"),
+                [id],
+                row_to_backlog,
+            )
+            .optional()?
+            .ok_or(StoreError::BacklogNotFound(id))
+    }
+
+    /// The bot's backlog (every bot's with `None`), next first. `open_only`: queued and candidates.
+    pub fn backlog(
+        &self,
+        bot: Option<&str>,
+        open_only: bool,
+    ) -> Result<Vec<BacklogEntry>, StoreError> {
+        let open = if open_only {
+            "AND status IN ('queued','candidate')"
+        } else {
+            ""
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {BACKLOG_COLUMNS} FROM backlog WHERE (?1 IS NULL OR bot = ?1) {open}
+             ORDER BY bot, {BACKLOG_ORDER}"
+        ))?;
+        let rows = stmt.query_map([bot], row_to_backlog)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The newest change to any of the bot's candidates.
+    pub fn candidates_changed_at(&self, bot: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(updated_at) FROM backlog WHERE bot = ?1 AND status = 'candidate'",
+            [bot],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Adds an entry by hand (or by the bot): queued, never touched by sync.
+    pub fn add_backlog(
+        &self,
+        bot: &str,
+        title: &str,
+        body: &str,
+        url: Option<&str>,
+        rank: Option<i64>,
+    ) -> Result<BacklogEntry, StoreError> {
+        let at = now();
+        let tx = self.conn.unchecked_transaction()?;
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM backlog", [], |r| r.get(0))?;
+        tx.execute(
+            &format!(
+                "INSERT INTO backlog (bot, source, external_id, origin, title, body, url, rank, rank_set,
+                     sort_at, status, decided, created_at, updated_at)
+                 VALUES (?1, 'manual', ?2, '{ORIGIN_MANUAL}', ?3, ?4, ?5, ?6, ?7, ?8, 'queued', 1, ?8, ?8)"
+            ),
+            params![
+                bot,
+                format!("manual:{at}-{n}"),
+                title,
+                body,
+                url,
+                rank.unwrap_or(DEFAULT_RANK),
+                i64::from(rank.is_some()),
+                at
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        self.backlog_entry(id)
+    }
+
+    /// `keep`: queue it (a candidate, or one dropped earlier). Else drop it. Either way sync
+    /// leaves the decision alone while the issue stays what it was (assigned or not).
+    pub fn decide_backlog(
+        &self,
+        id: i64,
+        keep: bool,
+        reason: Option<&str>,
+    ) -> Result<BacklogEntry, StoreError> {
+        let entry = self.backlog_entry(id)?;
+        if entry.status == BacklogStatus::Promoted {
+            return Err(StoreError::BacklogState {
+                id,
+                status: entry.status.as_str(),
+                action: if keep { "kept" } else { "dropped" },
+            });
+        }
+        let to = if keep {
+            BacklogStatus::Queued
+        } else {
+            BacklogStatus::Dropped
+        };
+        self.conn.execute(
+            "UPDATE backlog SET status = ?2, decided = 1, reason = COALESCE(?3, reason), updated_at = ?4
+             WHERE id = ?1",
+            params![id, to.as_str(), reason, now()],
+        )?;
+        self.backlog_entry(id)
+    }
+
+    pub fn rank_backlog(&self, id: i64, rank: i64) -> Result<BacklogEntry, StoreError> {
+        let entry = self.backlog_entry(id)?;
+        if entry.status == BacklogStatus::Promoted {
+            return Err(StoreError::BacklogState {
+                id,
+                status: entry.status.as_str(),
+                action: "ranked",
+            });
+        }
+        self.conn.execute(
+            "UPDATE backlog SET rank = ?2, rank_set = 1, updated_at = ?3 WHERE id = ?1",
+            params![id, rank, now()],
+        )?;
+        self.backlog_entry(id)
+    }
+
+    /// Brings the bot's `source` entries in line with the open issues a sync found: new ones
+    /// are added, ones that came back are reopened, and the ones not found any more (closed, or
+    /// no longer assigned the way they were) are dropped. Promoted entries are left alone: their
+    /// item has the issue now. One transaction.
+    pub fn sync_backlog(
+        &self,
+        bot: &str,
+        source: &str,
+        hits: &[BacklogHit],
+    ) -> Result<SyncReport, StoreError> {
+        let at = now();
+        let tx = self.conn.unchecked_transaction()?;
+        let mut report = SyncReport::default();
+        for hit in hits {
+            let current = tx
+                .query_row(
+                    &format!(
+                        "SELECT {BACKLOG_COLUMNS} FROM backlog WHERE bot = ?1 AND source = ?2 AND external_id = ?3"
+                    ),
+                    params![bot, source, hit.external_id],
+                    row_to_backlog,
+                )
+                .optional()?;
+            let Some(entry) = current else {
+                tx.execute(
+                    "INSERT INTO backlog (bot, source, external_id, origin, title, body, url, rank,
+                         sort_at, status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                    params![
+                        bot,
+                        source,
+                        hit.external_id,
+                        hit.origin,
+                        hit.title,
+                        hit.body,
+                        hit.url,
+                        hit.rank,
+                        hit.sort_at,
+                        default_status(hit.origin).as_str(),
+                        at
+                    ],
+                )?;
+                report.added += 1;
+                continue;
+            };
+            if entry.status == BacklogStatus::Promoted {
+                continue;
+            }
+            // Assigned to me now, or not any more: the earlier decision was about the other case.
+            let (status, decided, reason) = if entry.origin != hit.origin {
+                let why = if hit.origin == ORIGIN_ASSIGNED {
+                    "assigned to you"
+                } else {
+                    "no longer assigned to you"
+                };
+                (default_status(hit.origin), false, Some(why))
+            } else if entry.status == BacklogStatus::Dropped && !entry.decided {
+                report.reopened += 1;
+                (default_status(hit.origin), false, Some("open again"))
+            } else {
+                (entry.status, entry.decided, None)
+            };
+            let rank = if entry.rank_set { entry.rank } else { hit.rank };
+            tx.execute(
+                "UPDATE backlog SET origin = ?2, title = ?3, body = ?4, url = ?5, rank = ?6, sort_at = ?7,
+                     status = ?8, decided = ?9, reason = COALESCE(?10, reason), updated_at = ?11
+                 WHERE id = ?1 AND (origin, title, body, url, rank, sort_at, status, decided)
+                     IS NOT (?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.id,
+                    hit.origin,
+                    hit.title,
+                    hit.body,
+                    hit.url,
+                    rank,
+                    hit.sort_at,
+                    status.as_str(),
+                    decided,
+                    reason,
+                    at
+                ],
+            )?;
+        }
+        let found: std::collections::HashSet<&str> =
+            hits.iter().map(|h| h.external_id.as_str()).collect();
+        let open: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, external_id FROM backlog WHERE bot = ?1 AND source = ?2
+                 AND status IN ('queued','candidate') AND origin IN ('assigned','unassigned')",
+            )?;
+            stmt.query_map(params![bot, source], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (id, key) in open {
+            if found.contains(key.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE backlog SET status = 'dropped', decided = 0, updated_at = ?2,
+                     reason = 'closed, or no longer matches [[backlog.github]]'
+                 WHERE id = ?1",
+                params![id, at],
+            )?;
+            report.dropped += 1;
+        }
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Takes the bot's next queued entry off the backlog and files it as a planned item. One
+    /// transaction. `None` when nothing is queued. An entry whose item already exists (filed
+    /// before) is marked promoted to that item and the next one is tried.
+    pub fn promote_next(&self, bot: &str) -> Result<Option<(BacklogEntry, Item)>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        loop {
+            let next = tx
+                .query_row(
+                    &format!(
+                        "SELECT {BACKLOG_COLUMNS} FROM backlog WHERE bot = ?1 AND status = 'queued'
+                         ORDER BY rank, sort_at, id LIMIT 1"
+                    ),
+                    [bot],
+                    row_to_backlog,
+                )
+                .optional()?;
+            let Some(entry) = next else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            let key = entry.item_external_id();
+            let new = NewItem {
+                bot,
+                source: entry.item_source(),
+                external_id: Some(&key),
+                title: &entry.title,
+                body: &entry.body,
+                url: entry.url.as_deref(),
+            };
+            let (item, reason) = match self.add_item(&new)? {
+                Some(item) => (Some(item), "picked up"),
+                None => (None, "already an item"),
+            };
+            let item_id: i64 = match &item {
+                Some(i) => i.id,
+                None => tx.query_row(
+                    "SELECT id FROM items WHERE bot = ?1 AND source = ?2 AND external_id = ?3",
+                    params![bot, new.source, key],
+                    |r| r.get(0),
+                )?,
+            };
+            tx.execute(
+                "UPDATE backlog SET status = 'promoted', item_id = ?2, reason = ?3, updated_at = ?4
+                 WHERE id = ?1",
+                params![entry.id, item_id, reason, now()],
+            )?;
+            if let Some(item) = item {
+                self.event(item.id, "backlog", &entry.id.to_string())?;
+                tx.commit()?;
+                let entry = self.backlog_entry(entry.id)?;
+                return Ok(Some((entry, item)));
+            }
+        }
     }
 
     pub fn cursor(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -654,6 +1200,282 @@ mod tests {
         s.set_paused("bar", false).unwrap();
         s.rename_bot("bar", "foo", "t").unwrap();
         assert!(!s.paused("foo").unwrap());
+    }
+
+    fn hit(n: u32, origin: &'static str, rank: i64, sort_at: i64) -> BacklogHit {
+        BacklogHit {
+            external_id: format!("issue:o/r#{n}"),
+            origin,
+            title: format!("Issue o/r#{n}"),
+            body: format!("body {n}"),
+            url: format!("https://github.com/o/r/issues/{n}"),
+            rank,
+            sort_at,
+        }
+    }
+
+    fn open_backlog(s: &Store, bot: &str) -> Vec<(String, BacklogStatus)> {
+        s.backlog(Some(bot), true)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.external_id, e.status))
+            .collect()
+    }
+
+    #[test]
+    fn sync_queues_assigned_lists_candidates_and_drops_what_is_gone() {
+        let s = Store::open_in_memory().unwrap();
+        let first = [
+            hit(1, ORIGIN_ASSIGNED, 4, 30),
+            hit(2, ORIGIN_ASSIGNED, 1, 50),
+            hit(3, ORIGIN_UNASSIGNED, 4, 10),
+            hit(4, ORIGIN_ASSIGNED, 4, 20),
+        ];
+        let r = s.sync_backlog("a", "github", &first).unwrap();
+        assert_eq!(
+            r,
+            SyncReport {
+                added: 4,
+                reopened: 0,
+                dropped: 0
+            }
+        );
+        // Queued first, by rank (p1 before none), then oldest update first; then candidates.
+        assert_eq!(
+            open_backlog(&s, "a"),
+            [
+                ("issue:o/r#2".to_string(), BacklogStatus::Queued),
+                ("issue:o/r#4".to_string(), BacklogStatus::Queued),
+                ("issue:o/r#1".to_string(), BacklogStatus::Queued),
+                ("issue:o/r#3".to_string(), BacklogStatus::Candidate),
+            ]
+        );
+        // The same result again changes nothing.
+        let before = s.backlog(Some("a"), false).unwrap();
+        assert_eq!(
+            s.sync_backlog("a", "github", &first).unwrap(),
+            SyncReport::default()
+        );
+        let after = s.backlog(Some("a"), false).unwrap();
+        assert_eq!(
+            before.iter().map(|e| e.updated_at).collect::<Vec<_>>(),
+            after.iter().map(|e| e.updated_at).collect::<Vec<_>>()
+        );
+        // #4 closed, #3 assigned to me: #4 is dropped with a reason, #3 is queued.
+        let second = [
+            hit(1, ORIGIN_ASSIGNED, 4, 30),
+            hit(2, ORIGIN_ASSIGNED, 1, 50),
+            hit(3, ORIGIN_ASSIGNED, 4, 10),
+        ];
+        let r = s.sync_backlog("a", "github", &second).unwrap();
+        assert_eq!(r.dropped, 1);
+        let all = s.backlog(Some("a"), false).unwrap();
+        let four = all.iter().find(|e| e.external_id == "issue:o/r#4").unwrap();
+        assert_eq!(four.status, BacklogStatus::Dropped);
+        assert!(four.reason.as_deref().unwrap().contains("closed"));
+        let three = all.iter().find(|e| e.external_id == "issue:o/r#3").unwrap();
+        assert_eq!(
+            (three.status, three.reason.as_deref()),
+            (BacklogStatus::Queued, Some("assigned to you"))
+        );
+        // #4 reopened: back in the queue.
+        let r = s.sync_backlog("a", "github", &first[..]).unwrap();
+        assert_eq!(r.reopened, 1);
+        assert!(open_backlog(&s, "a").contains(&("issue:o/r#4".into(), BacklogStatus::Queued)));
+        // Another bot's backlog is its own.
+        assert!(open_backlog(&s, "b").is_empty());
+    }
+
+    #[test]
+    fn sync_keeps_decisions_and_hand_set_ranks() {
+        let s = Store::open_in_memory().unwrap();
+        let hits = [
+            hit(1, ORIGIN_UNASSIGNED, 4, 1),
+            hit(2, ORIGIN_UNASSIGNED, 4, 2),
+            hit(3, ORIGIN_ASSIGNED, 2, 3),
+        ];
+        s.sync_backlog("a", "github", &hits).unwrap();
+        let id = |n: u32| {
+            s.backlog(Some("a"), false)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.external_id == format!("issue:o/r#{n}"))
+                .unwrap()
+                .id
+        };
+        s.decide_backlog(id(1), true, Some("touches my reset code"))
+            .unwrap();
+        s.decide_backlog(id(2), false, Some("python bindings"))
+            .unwrap();
+        s.rank_backlog(id(3), 0).unwrap();
+        s.sync_backlog("a", "github", &hits).unwrap();
+        let one = s.backlog_entry(id(1)).unwrap();
+        assert_eq!(
+            (one.status, one.reason.as_deref()),
+            (BacklogStatus::Queued, Some("touches my reset code"))
+        );
+        assert_eq!(
+            s.backlog_entry(id(2)).unwrap().status,
+            BacklogStatus::Dropped
+        );
+        assert_eq!(
+            s.backlog_entry(id(3)).unwrap().rank,
+            0,
+            "hand-set rank kept"
+        );
+        // A kept candidate that disappears (closed) is dropped like any other.
+        s.sync_backlog("a", "github", &hits[1..]).unwrap();
+        assert_eq!(
+            s.backlog_entry(id(1)).unwrap().status,
+            BacklogStatus::Dropped
+        );
+        // A dropped candidate assigned to me later is queued: assignment overrides triage.
+        s.sync_backlog("a", "github", &[hit(2, ORIGIN_ASSIGNED, 4, 2)])
+            .unwrap();
+        assert_eq!(
+            s.backlog_entry(id(2)).unwrap().status,
+            BacklogStatus::Queued
+        );
+    }
+
+    #[test]
+    fn promote_takes_the_top_entry_once() {
+        let s = Store::open_in_memory().unwrap();
+        s.sync_backlog(
+            "a",
+            "github",
+            &[hit(1, ORIGIN_ASSIGNED, 4, 1), hit(2, ORIGIN_ASSIGNED, 1, 2)],
+        )
+        .unwrap();
+        let manual = s
+            .add_backlog("a", "write docs", "the README", None, Some(9))
+            .unwrap();
+        assert_eq!(manual.status, BacklogStatus::Queued);
+
+        let (entry, item) = s.promote_next("a").unwrap().unwrap();
+        assert_eq!(entry.external_id, "issue:o/r#2", "p1 first");
+        assert_eq!(entry.status, BacklogStatus::Promoted);
+        assert_eq!(entry.item_id, Some(item.id));
+        assert_eq!(
+            (item.source.as_str(), item.external_id.as_deref()),
+            ("github", Some("issue:o/r#2"))
+        );
+        assert_eq!(item.status, Status::Planned);
+        assert_eq!(item.title, "Issue o/r#2");
+
+        let (_, second) = s.promote_next("a").unwrap().unwrap();
+        assert_eq!(second.external_id.as_deref(), Some("issue:o/r#1"));
+        let (_, third) = s.promote_next("a").unwrap().unwrap();
+        assert_eq!(third.source, "backlog", "manual entries are not GitHub's");
+        assert!(s.promote_next("a").unwrap().is_none());
+        // A promoted entry is left alone by sync and can't be kept, dropped or ranked.
+        s.sync_backlog("a", "github", &[]).unwrap();
+        assert_eq!(
+            s.backlog_entry(entry.id).unwrap().status,
+            BacklogStatus::Promoted
+        );
+        assert!(s.decide_backlog(entry.id, false, None).is_err());
+        assert!(s.rank_backlog(entry.id, 0).is_err());
+    }
+
+    #[test]
+    fn promote_skips_an_issue_that_is_already_an_item() {
+        let s = Store::open_in_memory().unwrap();
+        let existing = s
+            .add_item(&NewItem {
+                bot: "a",
+                source: "github",
+                external_id: Some("issue:o/r#1"),
+                title: "t",
+                body: "b",
+                url: None,
+            })
+            .unwrap()
+            .unwrap();
+        s.sync_backlog(
+            "a",
+            "github",
+            &[hit(1, ORIGIN_ASSIGNED, 1, 1), hit(2, ORIGIN_ASSIGNED, 2, 1)],
+        )
+        .unwrap();
+        let (_, item) = s.promote_next("a").unwrap().unwrap();
+        assert_eq!(item.external_id.as_deref(), Some("issue:o/r#2"));
+        let one = s
+            .backlog(Some("a"), false)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.external_id == "issue:o/r#1")
+            .unwrap();
+        assert_eq!(
+            (one.status, one.item_id, one.reason.as_deref()),
+            (
+                BacklogStatus::Promoted,
+                Some(existing.id),
+                Some("already an item")
+            )
+        );
+    }
+
+    #[test]
+    fn progress_shows_only_while_working() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.add_item(&chat("a", "long job")).unwrap().unwrap().id;
+        assert!(matches!(
+            s.progress(id, "reading code"),
+            Err(StoreError::NotWorking { .. })
+        ));
+        s.transition(id, Status::Working, "").unwrap();
+        assert_eq!(
+            s.progress(id, "reading code").unwrap().reply.as_deref(),
+            Some("reading code")
+        );
+        s.set_reply(id, "the answer").unwrap();
+        s.transition(id, Status::Done, "").unwrap();
+        assert!(s.progress(id, "late").is_err());
+        assert_eq!(s.item(id).unwrap().reply.as_deref(), Some("the answer"));
+    }
+
+    #[test]
+    fn open_counts_and_answers() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.add_item(&chat("a", "1")).unwrap().unwrap().id;
+        let b = s.add_item(&chat("a", "2")).unwrap().unwrap().id;
+        s.add_item(&chat("other", "3")).unwrap();
+        s.transition(b, Status::Working, "").unwrap();
+        s.ask(b, "ok?").unwrap();
+        assert_eq!(
+            s.open_counts("a").unwrap(),
+            OpenCounts {
+                planned: 1,
+                working: 0,
+                needs_you: 1
+            }
+        );
+        s.answer(b, "yes").unwrap();
+        s.transition(b, Status::Working, "").unwrap();
+        s.ask(b, "sure?").unwrap();
+        s.answer(b, "very").unwrap();
+        assert_eq!(s.answers(b).unwrap(), ["yes", "very"]);
+        assert!(s.answers(a).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retire_and_rename_carry_the_backlog() {
+        let s = Store::open_in_memory().unwrap();
+        s.sync_backlog("foo", "github", &[hit(1, ORIGIN_ASSIGNED, 4, 1)])
+            .unwrap();
+        s.retire_bot("foo", "t1").unwrap();
+        assert!(open_backlog(&s, "foo").is_empty(), "a new foo starts clean");
+        let old = s.backlog(Some("foo~t1"), false).unwrap();
+        assert_eq!(
+            (old[0].status, old[0].reason.as_deref()),
+            (BacklogStatus::Dropped, Some("bot removed"))
+        );
+        s.sync_backlog("bar", "github", &[hit(1, ORIGIN_ASSIGNED, 4, 1)])
+            .unwrap();
+        s.rename_bot("bar", "baz", "t2").unwrap();
+        assert_eq!(open_backlog(&s, "baz").len(), 1);
+        assert!(open_backlog(&s, "bar").is_empty());
     }
 
     #[test]

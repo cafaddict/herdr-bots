@@ -1,4 +1,5 @@
-//! The long-running process: socket, scheduler, trigger polls, config reload, status snapshot.
+//! The long-running process: socket, scheduler, trigger polls, backlog heartbeat, config reload,
+//! status snapshot.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use crate::ipc;
 use crate::paths::Paths;
 use crate::schedule::Schedule;
 use crate::store::{NewItem, Status, Store};
-use crate::{triggers, worker};
+use crate::{backlog, triggers, worker};
 
 pub async fn run(paths: Paths) -> anyhow::Result<()> {
     paths.ensure()?;
@@ -35,6 +36,7 @@ pub async fn run(paths: Paths) -> anyhow::Result<()> {
     });
     tokio::spawn(scheduler(Arc::clone(&app)));
     tokio::spawn(triggers::poll_loop(Arc::clone(&app)));
+    tokio::spawn(backlog::heartbeat(Arc::clone(&app)));
     tokio::spawn(watch_config(Arc::clone(&app)));
     tokio::spawn(snapshot_writer(Arc::clone(&app)));
     app.changed.notify_one();
