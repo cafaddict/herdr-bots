@@ -1,6 +1,6 @@
 //! State the daemon's tasks share.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -24,6 +24,12 @@ pub struct Turn {
     pub note: Option<String>,
 }
 
+#[derive(Default)]
+struct Bots {
+    loaded: BTreeMap<String, Arc<BotConfig>>,
+    removing: HashSet<String>,
+}
+
 pub struct App {
     pub paths: Paths,
     pub config: DaemonConfig,
@@ -31,7 +37,7 @@ pub struct App {
     /// This program, for the paths written into bots' rules.
     pub exe: PathBuf,
     store: Mutex<Store>,
-    bots: RwLock<BTreeMap<String, BotConfig>>,
+    bots: RwLock<Bots>,
     bot_errors: RwLock<BTreeMap<String, String>>,
     actors: Mutex<HashMap<String, mpsc::UnboundedSender<Turn>>>,
     /// Pinged on every change; the snapshot writer and the scheduler listen.
@@ -69,28 +75,44 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub fn bot(&self, id: &str) -> Option<BotConfig> {
+    pub fn bot(&self, id: &str) -> Option<Arc<BotConfig>> {
         self.bots
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loaded
             .get(id)
             .cloned()
     }
 
-    pub fn bots(&self) -> Vec<BotConfig> {
+    pub fn bots(&self) -> Vec<Arc<BotConfig>> {
         self.bots
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .loaded
             .values()
             .cloned()
             .collect()
     }
 
-    pub fn set_bots(&self, bots: BTreeMap<String, BotConfig>, errors: BTreeMap<String, String>) {
-        *self
+    pub fn set_bots(&self, configs: BTreeMap<String, BotConfig>, errors: BTreeMap<String, String>) {
+        let mut bots = self
             .bots
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = bots;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Bots { loaded, removing } = &mut *bots;
+        // Keep the same config handle on a no-op reload so pending refreshes can finish.
+        *loaded = configs
+            .into_iter()
+            .filter(|(id, _)| !removing.contains(id))
+            .map(|(id, cfg)| {
+                let config = loaded
+                    .remove(&id)
+                    .filter(|loaded| **loaded == cfg)
+                    .unwrap_or_else(|| Arc::new(cfg));
+                (id, config)
+            })
+            .collect();
+        drop(bots);
         *self
             .bot_errors
             .write()
@@ -98,6 +120,34 @@ impl App {
         self.bots_changed.notify_waiters();
         self.backlog_wake.notify_one();
         self.changed.notify_one();
+    }
+
+    pub fn is_current_bot(&self, bot: &Arc<BotConfig>) -> bool {
+        self.bot(&bot.id)
+            .is_some_and(|current| Arc::ptr_eq(&current, bot))
+    }
+
+    /// Call with the store locked to exclude this bot before promotion can see the canceled items.
+    pub fn begin_remove(&self, id: &str) -> bool {
+        let mut bots = self
+            .bots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !bots.removing.insert(id.to_owned()) {
+            return false;
+        }
+        bots.loaded.remove(id);
+        self.backlog_wake.notify_one();
+        self.changed.notify_one();
+        true
+    }
+
+    pub fn finish_remove(&self, id: &str) {
+        self.bots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .removing
+            .remove(id);
     }
 
     pub fn register_actor(&self, bot: &str, tx: mpsc::UnboundedSender<Turn>) {

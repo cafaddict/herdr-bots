@@ -17,6 +17,18 @@ case "$1 ${2:-}" in
         --no-assignee) file="$dir/unassigned.json" ;;
       esac
     done
+    hold="$dir/hold-assigned"
+    if [ "$file" = "$dir/assigned.json" ] && [ -f "$hold" ]; then
+      result=$(cat "$file")
+      touch "$dir/searching-assigned"
+      attempts=0
+      while [ -f "$hold" ] && [ "$attempts" -lt 500 ]; do
+        sleep 0.02
+        attempts=$((attempts + 1))
+      done
+      printf '%s\n' "$result"
+      exit 0
+    fi
     if [ -n "$file" ] && [ -f "$file" ]; then cat "$file"; else echo '[]'; fi ;;
   "search prs") echo '[]' ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;

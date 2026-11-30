@@ -300,8 +300,11 @@ CREATE TABLE IF NOT EXISTS cursors (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+"#;
+
+const BACKLOG_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS backlog (
-    id          INTEGER PRIMARY KEY,
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
     bot         TEXT NOT NULL,
     source      TEXT NOT NULL,             -- github | manual
     external_id TEXT NOT NULL,             -- issue:o/r#N | manual:<ms>
@@ -387,12 +390,8 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 
 fn retire(tx: &rusqlite::Transaction<'_>, bot: &str, tag: &str) -> Result<(), StoreError> {
     let archived = format!("{bot}~{tag}");
-    tx.execute(
-        "UPDATE backlog SET status = 'dropped', reason = 'bot removed', updated_at = ?2
-         WHERE bot = ?1 AND status IN ('candidate','queued')",
-        params![bot, now()],
-    )?;
-    for table in ["items", "workers", "backlog"] {
+    tx.execute("DELETE FROM backlog WHERE bot = ?1", [bot])?;
+    for table in ["items", "workers"] {
         tx.execute(
             &format!("UPDATE {table} SET bot = ?2 WHERE bot = ?1"),
             params![bot, archived],
@@ -434,11 +433,33 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self, StoreError> {
+    fn init(mut conn: Connection) -> Result<Self, StoreError> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        // A backlog ID in a panel or CLI command must never point to a different entry after rm.
+        let legacy_backlog = tx
+            .query_row(
+                "SELECT instr(upper(sql), 'AUTOINCREMENT') = 0 FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'backlog'",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if legacy_backlog {
+            tx.execute_batch("ALTER TABLE backlog RENAME TO legacy_backlog; DROP INDEX IF EXISTS backlog_by_bot;")?;
+        }
+        tx.execute_batch(BACKLOG_SCHEMA)?;
+        if legacy_backlog {
+            tx.execute_batch(&format!(
+                "INSERT INTO backlog ({BACKLOG_COLUMNS}) SELECT {BACKLOG_COLUMNS} FROM legacy_backlog;
+                 DROP TABLE legacy_backlog;"
+            ))?;
+        }
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -713,9 +734,8 @@ impl Store {
         Ok(())
     }
 
-    /// Frees a deleted bot's id: its pause state, seen trigger keys and baselines go, its open
-    /// backlog entries are dropped, and its history (items, workers, backlog) is relabeled
-    /// `<bot>~<tag>`. A new bot of that name starts clean.
+    /// Frees a deleted bot's id: its pause state, seen trigger keys, baselines and backlog go.
+    /// Its item and worker history is relabeled `<bot>~<tag>`.
     pub fn retire_bot(&self, bot: &str, tag: &str) -> Result<(), StoreError> {
         let tx = self.conn.unchecked_transaction()?;
         retire(&tx, bot, tag)?;
@@ -811,7 +831,11 @@ impl Store {
     ) -> Result<BacklogEntry, StoreError> {
         let at = now();
         let tx = self.conn.unchecked_transaction()?;
-        let n: i64 = tx.query_row("SELECT COUNT(*) FROM backlog", [], |r| r.get(0))?;
+        let n: i64 = tx.query_row(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'backlog'), 0)",
+            [],
+            |r| r.get(0),
+        )?;
         tx.execute(
             &format!(
                 "INSERT INTO backlog (bot, source, external_id, origin, title, body, url, rank, rank_set,
@@ -1460,22 +1484,39 @@ mod tests {
     }
 
     #[test]
-    fn retire_and_rename_carry_the_backlog() {
+    fn retire_clears_the_backlog_and_rename_moves_it() {
         let s = Store::open_in_memory().unwrap();
         s.sync_backlog("foo", "github", &[hit(1, ORIGIN_ASSIGNED, 4, 1)])
             .unwrap();
         s.retire_bot("foo", "t1").unwrap();
         assert!(open_backlog(&s, "foo").is_empty(), "a new foo starts clean");
-        let old = s.backlog(Some("foo~t1"), false).unwrap();
-        assert_eq!(
-            (old[0].status, old[0].reason.as_deref()),
-            (BacklogStatus::Dropped, Some("bot removed"))
-        );
+        assert!(s.backlog(None, false).unwrap().is_empty());
         s.sync_backlog("bar", "github", &[hit(1, ORIGIN_ASSIGNED, 4, 1)])
             .unwrap();
         s.rename_bot("bar", "baz", "t2").unwrap();
         assert_eq!(open_backlog(&s, "baz").len(), 1);
         assert!(open_backlog(&s, "bar").is_empty());
+    }
+
+    #[test]
+    fn upgrading_a_backlog_preserves_ids_and_never_reuses_deleted_ids() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(&BACKLOG_SCHEMA.replace(" AUTOINCREMENT", ""))
+            .unwrap();
+        let legacy = Store { conn };
+        legacy
+            .sync_backlog("old", "github", &[hit(1, ORIGIN_ASSIGNED, 4, 1)])
+            .unwrap();
+        let (entry, item) = legacy.promote_next("old").unwrap().unwrap();
+
+        let s = Store::init(legacy.conn).unwrap();
+        assert_eq!(s.backlog_entry(entry.id).unwrap().item_id, Some(item.id));
+        s.retire_bot("old", "t1").unwrap();
+        let next = s.add_backlog("new", "next", "", None, None).unwrap();
+        assert!(next.id > entry.id);
+        assert!(s.backlog_entry(entry.id).is_err());
+        assert_eq!(s.item(item.id).unwrap().bot, "old~t1");
     }
 
     #[test]
