@@ -188,12 +188,13 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
         Request::Ping => Ok(json!({ "pid": std::process::id() })),
         Request::Status => Ok(app.snapshot()),
         Request::Ask { bot, text, item } => {
+            let store = app.store();
             anyhow::ensure!(app.bot(&bot).is_some(), "no bot `{bot}`");
             let item = match item {
                 Some(id) => {
-                    let current = app.store().item(id)?;
+                    let current = store.item(id)?;
                     anyhow::ensure!(current.bot == bot, "item {id} belongs to {}", current.bot);
-                    app.store().answer(id, &text)?
+                    store.answer(id, &text)?
                 }
                 None => {
                     let title: String = text
@@ -211,9 +212,10 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
                         body: &text,
                         url: None,
                     };
-                    app.store().add_item(&new)?.context("item was not filed")?
+                    store.add_item(&new)?.context("item was not filed")?
                 }
             };
+            drop(store);
             app.enqueue(
                 &bot,
                 Turn {
@@ -295,11 +297,12 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
             url,
             rank,
         } => {
-            backlog_bot(app, &bot)?;
             anyhow::ensure!(!title.trim().is_empty(), "a backlog entry needs a title");
-            let entry = app
-                .store()
-                .add_backlog(&bot, &title, &body, url.as_deref(), rank)?;
+            let entry = {
+                let store = app.store();
+                backlog_bot(app, &bot)?;
+                store.add_backlog(&bot, &title, &body, url.as_deref(), rank)?
+            };
             backlog::promote_if_idle(app, &bot);
             Ok(serde_json::to_value(entry)?)
         }
@@ -323,7 +326,7 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
 }
 
 /// A loaded bot with a `[backlog]`: entries for any other bot would never be picked up.
-fn backlog_bot(app: &App, bot: &str) -> anyhow::Result<config::BotConfig> {
+fn backlog_bot(app: &App, bot: &str) -> anyhow::Result<Arc<config::BotConfig>> {
     let cfg = app.bot(bot).with_context(|| format!("no bot `{bot}`"))?;
     anyhow::ensure!(
         cfg.backlog.is_some(),
@@ -416,22 +419,35 @@ fn stamp() -> String {
 async fn remove_bot(app: &Arc<App>, bot: &str, force: bool) -> anyhow::Result<Value> {
     anyhow::ensure!(config::valid_bot_id(bot), "no bot `{bot}`");
     let home = app.paths.bot_home(bot);
-    anyhow::ensure!(home.is_dir(), "no bot `{bot}`");
+    let running = {
+        let store = app.store();
+        anyhow::ensure!(home.is_dir(), "no bot `{bot}`");
+        let running: Vec<String> = store
+            .workers(true, 1000)?
+            .into_iter()
+            .filter(|w| w.bot == bot)
+            .map(|w| w.name)
+            .collect();
+        anyhow::ensure!(
+            running.is_empty() || force,
+            "{bot} has running workers ({}); stop them first or use --force",
+            running.join(", ")
+        );
+        anyhow::ensure!(app.begin_remove(bot), "{bot} is already being removed");
+        running
+    };
+    let result = remove_held_bot(app, bot, &home, &running).await;
+    app.finish_remove(bot);
+    reload(app);
+    result
+}
 
-    let running: Vec<String> = app
-        .store()
-        .workers(true, 1000)?
-        .into_iter()
-        .filter(|w| w.bot == bot)
-        .map(|w| w.name)
-        .collect();
-    anyhow::ensure!(
-        running.is_empty() || force,
-        "{bot} has running workers ({}); stop them first or use --force",
-        running.join(", ")
-    );
-
-    // Stop new turns first, then cancel what's open, then end the processes.
+async fn remove_held_bot(
+    app: &Arc<App>,
+    bot: &str,
+    home: &Path,
+    running: &[String],
+) -> anyhow::Result<Value> {
     app.remove_actor(bot);
     let mut canceled = 0;
     {
@@ -446,7 +462,7 @@ async fn remove_bot(app: &Arc<App>, bot: &str, force: bool) -> anyhow::Result<Va
                 canceled += 1;
             }
         }
-        for name in &running {
+        for name in running {
             store.finish_worker(name, "failed", None, Some("stopped: its bot was removed"))?;
         }
     }
@@ -460,12 +476,21 @@ async fn remove_bot(app: &Arc<App>, bot: &str, force: bool) -> anyhow::Result<Va
     std::fs::create_dir_all(&trash)?;
     let tag = stamp();
     let dest = trash.join(format!("{bot}-{tag}"));
-    std::fs::rename(&home, &dest)
-        .with_context(|| format!("move {} to {}", home.display(), dest.display()))?;
-    // Free the name: a new bot called `bot` starts without this one's pause, seen triggers or items.
-    app.store().retire_bot(bot, &tag)?;
+    {
+        let store = app.store();
+        std::fs::rename(home, &dest)
+            .with_context(|| format!("move {} to {}", home.display(), dest.display()))?;
+        if let Err(e) = store.retire_bot(bot, &tag) {
+            std::fs::rename(&dest, home).with_context(|| {
+                format!(
+                    "restore {} after retiring {bot} failed: {e}",
+                    home.display()
+                )
+            })?;
+            return Err(e.into());
+        }
+    }
     info!(bot, trash = %dest.display(), canceled, "bot removed");
-    reload(app);
     Ok(
         json!({ "removed": bot, "trash": dest, "canceled_items": canceled, "stopped_workers": running }),
     )
@@ -473,6 +498,7 @@ async fn remove_bot(app: &Arc<App>, bot: &str, force: bool) -> anyhow::Result<Va
 
 /// Re-reads every bot.toml, rewrites each bot's HERDR-BOTS.md, and starts actors for new bots.
 pub fn reload(app: &Arc<App>) {
+    let store = app.store();
     let (bots, errors) = config::load_bots(&app.paths);
     for (id, err) in &errors {
         warn!(bot = id, "config: {err}");
@@ -486,10 +512,10 @@ pub fn reload(app: &Arc<App>) {
             warn!(bot = id, "write rules: {e}");
         }
     }
-    let ids: Vec<String> = bots.keys().cloned().collect();
     app.set_bots(bots, errors);
-    for id in ids {
-        runner::ensure_actor(app, &id);
+    drop(store);
+    for bot in app.bots() {
+        runner::ensure_actor(app, &bot.id);
     }
 }
 

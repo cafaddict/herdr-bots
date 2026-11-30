@@ -349,6 +349,97 @@ fn rm_cancels_items_and_moves_the_bot_to_trash() {
 }
 
 #[test]
+fn rm_blocks_backlog_promotion_and_clears_the_backlog() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Daemon::start(tmp.path());
+    d.cli(&["new", "gone"]).unwrap();
+    std::fs::write(
+        d.root.join("bots/gone/bot.toml"),
+        "[backlog]\nmax_waiting = 1\n",
+    )
+    .unwrap();
+    d.cli(&["reload"]).unwrap();
+
+    let filed: Value = serde_json::from_str(&d.cli(&["ask", "gone", "ASKME"]).unwrap()).unwrap();
+    let id = filed["id"].as_i64().unwrap();
+    d.until("item waiting for an answer", || {
+        d.item(id)["status"] == "needs_you"
+    });
+    d.cli(&["backlog", "add", "--bot", "gone", "--title", "next"])
+        .unwrap();
+    assert_eq!(d.backlog()[0]["status"], "queued");
+
+    let hold = d.fake.join("hold-kill-bot-gone");
+    std::fs::write(&hold, "").unwrap();
+    let (removed, during_remove, after_reload, refresh) = std::thread::scope(|scope| {
+        let remove = scope.spawn(|| d.cli(&["rm", "gone"]));
+        d.until("rm closing the terminal", || {
+            d.fake.join("killing-bot-gone").exists()
+        });
+        let refresh = d.cli(&["backlog", "sync", "gone"]);
+        let during_remove = d.status();
+        let reload = d.cli(&["reload"]);
+        let after_reload = d.status();
+        std::fs::remove_file(&hold).unwrap();
+        reload.unwrap();
+        (
+            remove.join().unwrap().unwrap(),
+            during_remove,
+            after_reload,
+            refresh,
+        )
+    });
+
+    let items = during_remove["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "rm filed a new item: {items:?}");
+    assert!(after_reload["bots"].as_array().unwrap().is_empty());
+    let removed: Value = serde_json::from_str(&removed).unwrap();
+    assert_eq!(removed["canceled_items"], 1);
+    assert_eq!(d.item(id)["status"], "canceled");
+    let status = d.status();
+    let items = status["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "rm filed a new item: {items:?}");
+    assert!(d.backlog().is_empty());
+    assert!(refresh.unwrap_err().contains("no bot `gone`"));
+}
+
+#[test]
+fn backlog_refresh_cannot_write_to_a_recreated_bot() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_issues(tmp.path(), "assigned.json", &[issue(1, "ASKME", &[])]);
+    let d = Daemon::start_with_fake_gh(tmp.path());
+    let config = "[backlog]\nheartbeat = \"every 1d\"\n[[backlog.github]]\nkind = \"assigned\"\nrepos = [\"o/r\"]\n";
+    let create_bot = || {
+        d.cli(&["new", "gone"]).unwrap();
+        std::fs::write(d.root.join("bots/gone/bot.toml"), config).unwrap();
+        d.cli(&["reload"]).unwrap();
+    };
+    create_bot();
+    d.until("initial heartbeat promoted an issue", || {
+        d.entry("issue:o/r#1")["status"] == "promoted"
+    });
+
+    write_issues(tmp.path(), "assigned.json", &[issue(2, "stale", &[])]);
+    let gh = tmp.path().join("gh-state");
+    let hold = gh.join("hold-assigned");
+    std::fs::write(&hold, "").unwrap();
+    let refresh: Value = std::thread::scope(|scope| {
+        let sync = scope.spawn(|| d.cli(&["backlog", "sync", "gone"]));
+        d.until("GitHub search waiting", || {
+            gh.join("searching-assigned").exists()
+        });
+        d.cli(&["rm", "gone"]).unwrap();
+        write_issues(tmp.path(), "assigned.json", &[]);
+        create_bot();
+        std::fs::remove_file(&hold).unwrap();
+        serde_json::from_str(&sync.join().unwrap().unwrap()).unwrap()
+    });
+    assert_eq!(refresh["added"], 0);
+    assert!(d.backlog().is_empty());
+    assert_eq!(d.items_of("github").len(), 1);
+}
+
+#[test]
 fn rename_moves_the_folder_and_its_items() {
     let tmp = tempfile::tempdir().unwrap();
     let d = Daemon::start(tmp.path());

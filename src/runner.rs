@@ -13,11 +13,13 @@ use crate::{backlog, templates};
 
 /// Starts the bot's actor if it has none, and queues its planned items.
 pub fn ensure_actor(app: &Arc<App>, bot: &str) {
-    if app.has_actor(bot) {
+    let store = app.store();
+    if app.bot(bot).is_none() || app.has_actor(bot) {
         return;
     }
     let (tx, rx) = mpsc::unbounded_channel();
     app.register_actor(bot, tx);
+    drop(store);
     tokio::spawn(actor(Arc::clone(app), bot.to_owned(), rx));
     requeue_planned(app, bot);
 }
@@ -59,21 +61,22 @@ async fn actor(app: Arc<App>, bot: String, mut rx: mpsc::UnboundedReceiver<Turn>
 }
 
 async fn run_turn(app: &App, bot_id: &str, turn: &Turn) -> anyhow::Result<()> {
-    let Some(bot) = app.bot(bot_id) else {
-        return Ok(());
-    };
-    let item = {
+    let (bot, item) = {
         let store = app.store();
+        let Some(bot) = app.bot(bot_id) else {
+            return Ok(());
+        };
         if store.paused(bot_id)? {
             return Ok(()); // stays planned; `resume` queues it again
         }
         let item = store.item(turn.item)?;
-        match item.status {
+        let item = match item.status {
             Status::Planned => store.transition(item.id, Status::Working, "turn")?,
             // A continuation (a worker reported back) on an item that's still open.
             Status::Working if turn.note.is_some() => item,
             _ => return Ok(()), // answered twice, canceled meanwhile, ...
-        }
+        };
+        (bot, item)
     };
     app.changed.notify_one();
     info!(bot = bot_id, item = item.id, "turn");

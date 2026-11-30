@@ -26,44 +26,22 @@ const TRIAGE_EXCERPT: usize = 600;
 /// After a failed refresh (gh not signed in yet, network), the next try comes this soon.
 const RETRY_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
-/// Refreshes the bot's backlog from GitHub. Every search must succeed before anything changes:
-/// a search that failed would otherwise look like all its issues had closed.
-pub async fn sync(app: &App, bot: &BotConfig) -> anyhow::Result<SyncReport> {
-    let Some(cfg) = &bot.backlog else {
-        anyhow::bail!("{} has no [backlog] in bot.toml", bot.id);
-    };
-    let mut hits = Vec::new();
-    let mut keys = HashSet::new();
-    // Assigned first: an issue that two entries find counts as assigned.
-    let mut entries: Vec<_> = cfg.github.iter().collect();
-    entries.sort_by_key(|e| e.kind != BacklogKind::Assigned);
-    for entry in entries {
-        for hit in github::backlog_hits(&app.config.gh, entry).await? {
-            if keys.insert(hit.external_id.clone()) {
-                hits.push(hit);
-            }
-        }
-    }
-    let report = app.store().sync_backlog(&bot.id, "github", &hits)?;
-    app.changed.notify_one();
-    Ok(report)
-}
-
 /// Takes queued entries off the bot's backlog while it has room: not paused, fewer than
 /// `max_working` items planned or working, fewer than `max_waiting` waiting on me. Each becomes
 /// a planned item and its turn is queued. Returns the items filed.
 pub fn promote_if_idle(app: &App, bot: &str) -> Vec<i64> {
-    let Some(cfg) = app.bot(bot).and_then(|b| b.backlog) else {
-        return Vec::new();
-    };
     let mut filed = Vec::new();
     loop {
         let promoted = {
             let store = app.store();
+            let Some(bot_config) = app.bot(bot) else {
+                break;
+            };
+            let Some(cfg) = &bot_config.backlog else {
+                break;
+            };
             let room = match (store.paused(bot), store.open_counts(bot)) {
-                (Ok(false), Ok(open)) => {
-                    has_room(&cfg, open.planned + open.working, open.needs_you)
-                }
+                (Ok(false), Ok(open)) => has_room(cfg, open.planned + open.working, open.needs_you),
                 (Err(e), _) | (_, Err(e)) => {
                     warn!(bot, "backlog: {e}");
                     false
@@ -114,6 +92,7 @@ pub fn triage_if_due(app: &App, bot: &str) -> Option<i64> {
 fn triage_if_due_at(app: &App, bot: &str, now: i64) -> Option<i64> {
     let item = {
         let store = app.store();
+        app.bot(bot)?.backlog.as_ref()?;
         let changed = store.candidates_changed_at(bot).ok().flatten()?;
         if store.has_open(bot, "triage").unwrap_or(true) {
             return None;
@@ -188,9 +167,34 @@ fn triage_if_due_at(app: &App, bot: &str, now: i64) -> Option<i64> {
     Some(item.id)
 }
 
-/// Sync, then triage and promotion, for one bot. What a heartbeat (and `backlog sync`) does.
-pub async fn refresh(app: &App, bot: &BotConfig) -> anyhow::Result<SyncReport> {
-    let report = sync(app, bot).await?;
+/// Refresh, then triage and promote. Every GitHub search must succeed before anything changes:
+/// a failed search would otherwise look like all its issues had closed.
+pub async fn refresh(app: &App, bot: &Arc<BotConfig>) -> anyhow::Result<SyncReport> {
+    let Some(cfg) = &bot.backlog else {
+        anyhow::bail!("{} has no [backlog] in bot.toml", bot.id);
+    };
+    if !app.is_current_bot(bot) {
+        return Ok(SyncReport::default());
+    }
+    let mut hits = Vec::new();
+    let mut keys = HashSet::new();
+    // Assigned first: an issue that two entries find counts as assigned.
+    let mut entries: Vec<_> = cfg.github.iter().collect();
+    entries.sort_by_key(|e| e.kind != BacklogKind::Assigned);
+    for entry in entries {
+        for hit in github::backlog_hits(&app.config.gh, entry).await? {
+            if keys.insert(hit.external_id.clone()) {
+                hits.push(hit);
+            }
+        }
+    }
+    let report = {
+        let store = app.store();
+        if !app.is_current_bot(bot) {
+            return Ok(SyncReport::default());
+        }
+        store.sync_backlog(&bot.id, "github", &hits)?
+    };
     if report != SyncReport::default() {
         info!(
             bot = bot.id,
@@ -200,6 +204,7 @@ pub async fn refresh(app: &App, bot: &BotConfig) -> anyhow::Result<SyncReport> {
             "backlog synced"
         );
     }
+    app.changed.notify_one();
     triage_if_due(app, &bot.id);
     promote_if_idle(app, &bot.id);
     Ok(report)
@@ -209,9 +214,9 @@ pub async fn refresh(app: &App, bot: &BotConfig) -> anyhow::Result<SyncReport> {
 /// `[backlog]` is new or changed. In between, at least once a minute, it takes queued entries
 /// off for bots that have room. Wakes early on [`App::backlog_wake`].
 pub async fn heartbeat(app: Arc<App>) {
-    let mut next: HashMap<String, (BacklogConfig, Option<DateTime<Local>>)> = HashMap::new();
+    let mut next: HashMap<String, (Arc<BotConfig>, Option<DateTime<Local>>)> = HashMap::new();
     loop {
-        let bots: Vec<BotConfig> = app
+        let bots: Vec<_> = app
             .bots()
             .into_iter()
             .filter(|b| b.backlog.is_some())
@@ -220,7 +225,9 @@ pub async fn heartbeat(app: Arc<App>) {
         for bot in &bots {
             let Some(cfg) = &bot.backlog else { continue };
             let due = match next.get(&bot.id) {
-                Some((seen, at)) => seen != cfg || at.is_some_and(|at| at <= Local::now()),
+                Some((seen, at)) => {
+                    !Arc::ptr_eq(seen, bot) || at.is_some_and(|at| at <= Local::now())
+                }
                 None => true,
             };
             if due {
@@ -238,7 +245,7 @@ pub async fn heartbeat(app: Arc<App>) {
                     let soon = Local::now() + RETRY_AFTER;
                     at = Some(at.map_or(soon, |at| at.min(soon)));
                 }
-                next.insert(bot.id.clone(), (cfg.clone(), at));
+                next.insert(bot.id.clone(), (Arc::clone(bot), at));
             } else {
                 promote_if_idle(&app, &bot.id);
             }

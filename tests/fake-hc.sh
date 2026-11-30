@@ -49,6 +49,17 @@ case "$cmd" in
     mkdir -p "$dir/.removed"; rm -rf "$dir/.removed/$name"
     [ ! -d "$t" ] || mv "$t" "$dir/.removed/$name"
     echo '{"removed":"t1"}' ;;
-  interrupt|kill) echo '{}' ;;
+  kill)
+    hold="$dir/hold-kill-$name"
+    if [ -e "$hold" ]; then
+      touch "$dir/killing-$name"
+      attempts=0
+      while [ -e "$hold" ] && [ "$attempts" -lt 500 ]; do
+        sleep 0.02
+        attempts=$((attempts + 1))
+      done
+    fi
+    echo '{}' ;;
+  interrupt) echo '{}' ;;
   *) echo "{\"error\":{\"kind\":\"unsupported\",\"message\":\"$cmd\"}}"; exit 2 ;;
 esac

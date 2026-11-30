@@ -141,13 +141,11 @@ repos = ["owner/repo"]
 allow_authors = ["teammate"]  # who may trigger this bot from GitHub/Linear
 ```
 
-To delete a bot, hover it in the Bots list (sidebar or panel) and click **Delete**, click **Delete** in its chat, or run `herdr-bots rm <id>`. Deleting does three
-things:
-
-- Cancels the bot's open items.
-- Ends its agent's terminal.
-- Moves its folder to `~/.herdr-bots/trash/<id>-<time>`. To bring the bot back, move the folder
-  back into `bots/<id>`.
+To delete a bot, hover it in the Bots list (sidebar or panel) and click **Delete**, click
+**Delete** in its chat, or run `herdr-bots rm <id>`. The daemon stops picking up work from
+the bot's backlog as soon as deletion starts, cancels open items, and clears the backlog.
+It ends the agent's terminal and moves the bot's folder to `~/.herdr-bots/trash/<id>-<time>`.
+To bring the bot back, move the folder back into `bots/<id>`.
 
 If the bot has workers running, `rm` refuses. `--force` (or the checkbox in the dialog) stops the
 workers too. Each stopped worker is then cleaned up like a finished one (see the worker step in
