@@ -119,6 +119,63 @@ pub struct LinearConfig {
     pub team: Option<String>,
 }
 
+/// Which open GitHub issues fill a backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BacklogKind {
+    /// Assigned to me: queued as they are.
+    Assigned,
+    /// Assigned to nobody: candidates the bot keeps or drops at triage.
+    Unassigned,
+}
+
+impl BacklogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BacklogKind::Assigned => "assigned",
+            BacklogKind::Unassigned => "unassigned",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogGithub {
+    pub kind: BacklogKind,
+    /// `owner/repo`. Empty = every repo (only for `assigned`).
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+/// Work the bot picks up by itself when it is idle.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BacklogConfig {
+    /// How often the backlog is refreshed from GitHub: `every 30m` or a cron line.
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat: String,
+    /// Nothing is taken off the backlog while this many of the bot's items are planned or working.
+    #[serde(default = "default_max_working")]
+    pub max_working: usize,
+    /// Nothing is taken off the backlog while this many of the bot's items wait for an answer.
+    #[serde(default = "default_max_waiting")]
+    pub max_waiting: usize,
+    #[serde(default)]
+    pub github: Vec<BacklogGithub>,
+}
+
+fn default_heartbeat() -> String {
+    "every 30m".into()
+}
+
+fn default_max_working() -> usize {
+    1
+}
+
+fn default_max_waiting() -> usize {
+    3
+}
+
 /// One bot, read from `bots/<id>/bot.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +191,7 @@ pub struct BotConfig {
     pub schedule: Vec<ScheduleEntry>,
     pub github: Option<GithubConfig>,
     pub linear: Option<LinearConfig>,
+    pub backlog: Option<BacklogConfig>,
     /// GitHub logins (and Linear emails) whose items this bot acts on. Empty = the daemon default.
     #[serde(default)]
     pub allow_authors: Vec<String>,
@@ -150,8 +208,38 @@ impl BotConfig {
         if bot.github.as_ref().is_some_and(|g| g.events.is_empty()) {
             return Err(invalid(path, "[github] needs at least one event"));
         }
+        if let Some(backlog) = &bot.backlog {
+            check_backlog(backlog, bot.github.as_ref()).map_err(|m| invalid(path, &m))?;
+        }
         Ok(bot)
     }
+}
+
+fn check_backlog(backlog: &BacklogConfig, github: Option<&GithubConfig>) -> Result<(), String> {
+    crate::schedule::Schedule::parse(&backlog.heartbeat)
+        .map_err(|e| format!("[backlog] heartbeat `{}`: {e}", backlog.heartbeat))?;
+    if backlog.max_working == 0 || backlog.max_waiting == 0 {
+        return Err("[backlog] max_working and max_waiting must be at least 1".into());
+    }
+    if backlog
+        .github
+        .iter()
+        .any(|g| g.kind == BacklogKind::Unassigned && g.repos.is_empty())
+    {
+        return Err(
+            "[[backlog.github]] kind = \"unassigned\" needs repos (otherwise it is all of GitHub)"
+                .into(),
+        );
+    }
+    let assigned_twice = backlog
+        .github
+        .iter()
+        .any(|g| g.kind == BacklogKind::Assigned)
+        && github.is_some_and(|g| g.events.contains(&GithubEvent::Assigned));
+    if assigned_twice {
+        return Err("assigned issues come from either [github] events = [\"assigned\"] or [[backlog.github]] kind = \"assigned\", not both".into());
+    }
+    Ok(())
 }
 
 /// Bot ids become terminal names (`bot-<id>`) and folder names, so keep them to hc's alphabet.
@@ -267,6 +355,56 @@ team = "ENG"
         let (bots, errors) = load_bots(&Paths::new(tmp.path()));
         assert!(bots.is_empty());
         assert_eq!(errors.len(), 3, "{errors:?}");
+    }
+
+    #[test]
+    fn backlog_parses_with_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixer",
+            r#"
+[backlog]
+[[backlog.github]]
+kind = "assigned"
+repos = ["o/r"]
+[[backlog.github]]
+kind = "unassigned"
+repos = ["o/r"]
+"#,
+        );
+        let (bots, errors) = load_bots(&Paths::new(tmp.path()));
+        assert!(errors.is_empty(), "{errors:?}");
+        let backlog = bots["fixer"].backlog.as_ref().unwrap();
+        assert_eq!(backlog.heartbeat, "every 30m");
+        assert_eq!((backlog.max_working, backlog.max_waiting), (1, 3));
+        assert_eq!(backlog.github[1].kind, BacklogKind::Unassigned);
+    }
+
+    #[test]
+    fn bad_backlogs_are_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cases = [
+            ("heartbeat", "[backlog]\nheartbeat = \"every\"\n"),
+            ("zero", "[backlog]\nmax_working = 0\n"),
+            ("unknown", "[backlog]\nmax_wroking = 2\n"),
+            (
+                "everywhere",
+                "[backlog]\n[[backlog.github]]\nkind = \"unassigned\"\n",
+            ),
+            (
+                "twice",
+                "[github]\nevents = [\"assigned\"]\n[backlog]\n[[backlog.github]]\nkind = \"assigned\"\n",
+            ),
+        ];
+        for (id, text) in cases {
+            write(tmp.path(), id, text);
+        }
+        let (bots, errors) = load_bots(&Paths::new(tmp.path()));
+        assert!(bots.is_empty(), "{bots:?}");
+        assert_eq!(errors.len(), cases.len(), "{errors:?}");
+        assert!(errors["everywhere"].contains("needs repos"));
+        assert!(errors["twice"].contains("not both"));
     }
 
     #[test]

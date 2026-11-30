@@ -49,6 +49,12 @@ enum Command {
         item: i64,
         question: String,
     },
+    /// For bots and workers: a one-line update on a working item, shown in the panel at once
+    /// (the turn's outbox answer replaces it).
+    Progress {
+        item: i64,
+        text: String,
+    },
     /// Mark an item done.
     Done {
         item: i64,
@@ -77,6 +83,9 @@ enum Command {
         /// Branch or commit to start from (default: the repo's current HEAD).
         #[arg(long)]
         base: Option<String>,
+        /// Have the worker open a draft PR.
+        #[arg(long)]
+        draft: bool,
     },
     /// For workers: report the result (the daemon notices when the worker's turn ends).
     WorkerDone {
@@ -99,9 +108,61 @@ enum Command {
         bot: String,
         to: String,
     },
+    /// A bot's backlog: work it picks up by itself when idle (see [backlog] in bot.toml).
+    Backlog {
+        #[command(subcommand)]
+        command: BacklogCommand,
+    },
     /// Register the daemon with launchd (macOS) or systemd --user (Linux) and start it.
     InstallService,
     UninstallService,
+}
+
+#[derive(Subcommand)]
+enum BacklogCommand {
+    /// Queued entries (next first) and candidates.
+    List {
+        #[arg(long)]
+        bot: Option<String>,
+        /// Also promoted and dropped entries.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Queue an entry of your own.
+    Add {
+        #[arg(long)]
+        bot: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        url: Option<String>,
+        /// Smaller runs first (p1 issues start at 1, unlabeled ones at 4). Default 4.
+        #[arg(long, allow_negative_numbers = true)]
+        rank: Option<i64>,
+    },
+    /// Queue a candidate (or an entry dropped earlier).
+    Keep {
+        id: i64,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Drop {
+        id: i64,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Set an entry's rank: smaller runs first.
+    Rank {
+        id: i64,
+        #[arg(allow_negative_numbers = true)]
+        rank: i64,
+    },
+    /// Refresh a bot's backlog from GitHub now.
+    Sync { bot: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -190,10 +251,12 @@ async fn main() -> anyhow::Result<()> {
             )
         }
         Command::UninstallService => service::uninstall(),
+        Command::Backlog { command } => backlog_command(&paths, command).await,
         other => {
             let req = match other {
                 Command::Ask { bot, text, item } => Request::Ask { bot, text, item },
                 Command::NeedsYou { item, question } => Request::NeedsYou { item, question },
+                Command::Progress { item, text } => Request::Progress { item, text },
                 Command::Done { item } => Request::Done { item },
                 Command::Cancel { item } => Request::Cancel { item },
                 Command::Pause { bot } => Request::Pause { bot },
@@ -204,6 +267,7 @@ async fn main() -> anyhow::Result<()> {
                     repo,
                     spec,
                     base,
+                    draft,
                 } => {
                     let repo = std::fs::canonicalize(&repo)
                         .with_context(|| format!("{}", repo.display()))?;
@@ -212,6 +276,7 @@ async fn main() -> anyhow::Result<()> {
                         repo,
                         spec,
                         base,
+                        draft,
                     }
                 }
                 Command::WorkerDone { name, pr, summary } => {
@@ -241,6 +306,62 @@ async fn new_bot(paths: &Paths, id: &str, new: &templates::NewBot<'_>) -> anyhow
     Ok(())
 }
 
+async fn backlog_command(paths: &Paths, command: BacklogCommand) -> anyhow::Result<()> {
+    let (req, list_json) = match command {
+        BacklogCommand::List { bot, all, json } => (Request::BacklogList { bot, all }, Some(json)),
+        BacklogCommand::Add {
+            bot,
+            title,
+            body,
+            url,
+            rank,
+        } => (
+            Request::BacklogAdd {
+                bot,
+                title,
+                body,
+                url,
+                rank,
+            },
+            None,
+        ),
+        BacklogCommand::Keep { id, reason } => (Request::BacklogKeep { id, reason }, None),
+        BacklogCommand::Drop { id, reason } => (Request::BacklogDrop { id, reason }, None),
+        BacklogCommand::Rank { id, rank } => (Request::BacklogRank { id, rank }, None),
+        BacklogCommand::Sync { bot } => (Request::BacklogSync { bot }, None),
+    };
+    let data = ipc::call(&paths.socket(), &req).await?;
+    match list_json {
+        Some(false) => print_backlog(&data),
+        Some(true) => println!("{}", serde_json::to_string_pretty(&data)?),
+        None => println!("{}", serde_json::to_string(&data)?),
+    }
+    Ok(())
+}
+
+fn print_backlog(data: &Value) {
+    let entries = data.as_array().map(Vec::as_slice).unwrap_or_default();
+    if entries.is_empty() {
+        println!("(empty)");
+    }
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    for e in entries {
+        let reason = e
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(|r| format!("  ({r})"))
+            .unwrap_or_default();
+        println!(
+            "  #{:<5} {:<10} rank {:<3} {:<12} {}{reason}",
+            e["id"],
+            s(e, "status"),
+            e["rank"],
+            s(e, "bot"),
+            s(e, "title")
+        );
+    }
+}
+
 fn print_status(data: &Value) {
     let empty = Vec::new();
     let list = |k: &str| {
@@ -257,8 +378,16 @@ fn print_status(data: &Value) {
         } else {
             ""
         };
+        let backlog = if b["backlog"].as_bool() == Some(true) {
+            format!(
+                "  backlog {} queued, {} to triage",
+                b["backlog_queued"], b["backlog_candidates"]
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "  {:<16} {:<10} {}{paused}",
+            "  {:<16} {:<10} {}{paused}{backlog}",
             s(&b, "id"),
             s(&b, "state"),
             s(&b, "agent")

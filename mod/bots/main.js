@@ -38,7 +38,9 @@ const hhmm = (ms) => {
 };
 // The daemon appends each answer to an item's body as "\n\n[answer] <text>".
 const ANSWER_SEP = "\n\n[answer] ";
-const SOURCE_LABEL = { schedule: "⏰ Schedule", github: "GitHub", linear: "Linear" };
+const SOURCE_LABEL = { schedule: "⏰ Schedule", github: "GitHub", linear: "Linear", backlog: "Backlog", triage: "Backlog triage" };
+// How many backlog entries the chat and the All window list before "+N more".
+const BACKLOG_ROWS = 8;
 // A daemon: { machine (null: this computer), bin, stateDir (null: ~/.herdr-bots/state) }.
 const MAIN_DAEMON = { machine: config.MACHINE ?? null, bin: config.BIN, stateDir: config.STATE_DIR ?? null };
 async function loadDaemons() {
@@ -71,7 +73,7 @@ const botKey = (d, id, multi) => (multi ? `${d.machine ?? "local"}/${id}` : id);
 // the daemon's own id (name, num) and a key that is unique across daemons.
 function mergeSnaps(list) {
   const multi = list.length > 1;
-  const out = { bots: [], items: [], workers: [], bot_errors: {}, version: null, daemons: [] };
+  const out = { bots: [], items: [], workers: [], backlog: [], bot_errors: {}, version: null, daemons: [] };
   for (const { daemon: d, snap } of list) {
     out.daemons.push({ daemon: d, up: Boolean(snap) });
     if (!snap) continue;
@@ -80,6 +82,7 @@ function mergeSnaps(list) {
     for (const b of snap.bots ?? []) out.bots.push({ ...b, id: key(b.id), name: b.id, daemon: d });
     for (const i of snap.items ?? []) out.items.push({ ...i, bot: key(i.bot), botName: i.bot, num: i.id, key: `${d.machine ?? "local"}#${i.id}`, daemon: d });
     for (const w of snap.workers ?? []) out.workers.push({ ...w, bot: key(w.bot) });
+    for (const e of snap.backlog ?? []) out.backlog.push({ ...e, bot: key(e.bot), botName: e.bot, key: `${d.machine ?? "local"}#b${e.id}`, daemon: d });
     for (const [id, e] of Object.entries(snap.bot_errors ?? {})) out.bot_errors[key(id)] = e;
   }
   return out;
@@ -490,10 +493,12 @@ export default class Bots extends View {
   sidebarRow(t, b) {
     const question = this.snap.items.find((i) => i.bot === b.id && i.status === "needs_you");
     const working = this.snap.items.find((i) => i.bot === b.id && i.status === "working");
+    const backlog = b.backlog_queued ? `${b.backlog_queued} in backlog` : null;
     const sub = b.paused ? "paused"
       : question ? (question.question ?? question.title)
       : working ? working.title
-      : b.planned ? `${b.planned} queued` : b.agent;
+      : b.planned ? [`${b.planned} queued`, backlog].filter(Boolean).join(" · ")
+      : backlog ?? b.agent;
     const open = panelShown() && shared("bots.chat") === b.id;
     const hovered = this.hoveredRow === b.id;
     return h_flex().id(`sb-${b.id}`).h(34).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer()
@@ -592,7 +597,7 @@ export default class Bots extends View {
     // chords use the Copy / Select links under the reply.
     return v_flex().id("bots-conversation").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.chatScroll)
       .on_drop((event, cx) => this.dropped(cx, event))
-      .px(12).pt(12).pb(4).gap(16).children(turns).child(this.renderWorkers(t));
+      .px(12).pt(12).pb(4).gap(16).children(turns).child(this.renderWorkers(t)).child(this.renderBacklog(t));
   }
 
   renderTurn(t, i) {
@@ -719,7 +724,7 @@ export default class Bots extends View {
     }
     return root.child(header)
       .child(this.renderBotList(t))
-      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().child(this.renderItems(t, false)).child(this.renderWorkers(t)))
+      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().child(this.renderItems(t, false)).child(this.renderWorkers(t)).child(this.renderBacklog(t)))
       .when(Boolean(this.error), (el) => el.child(div().px(12).py(6).text_size(11.5).text_color(t.blocked).child(this.error)))
       .child(this.renderInput(t));
   }
@@ -727,7 +732,8 @@ export default class Bots extends View {
   renderBotList(t) {
     const rows = this.snap.bots.map((b) => {
       const selected = b.id === this.selected;
-      const counts = [b.needs_you && `${b.needs_you} needs you`, b.working && "working", b.planned && `${b.planned} queued`]
+      const counts = [b.needs_you && `${b.needs_you} needs you`, b.working && "working", b.planned && `${b.planned} queued`,
+        b.backlog_queued && `${b.backlog_queued} in backlog`, b.backlog_candidates && `${b.backlog_candidates} to triage`]
         .filter(Boolean).join(" · ");
       return h_flex().id(`bot-${b.id}`).px(12).py(6).gap(6).flex_shrink_0().items_center().cursor_pointer()
         .bg(selected ? t.selected : t.chrome).hover((s) => s.bg(selected ? t.selected : t.hover))
@@ -1035,6 +1041,45 @@ export default class Bots extends View {
         .child(this.dot(t, "working"))
         .child(div().text_size(11.5).child(w.name))
         .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(w.pr_url ?? w.branch))));
+  }
+
+  // The selected bot's backlog: queued entries (next first), then candidates waiting for the
+  // bot's triage. Top moves an entry to the front; Keep queues a candidate; Drop removes one.
+  renderBacklog(t) {
+    const entries = (this.snap.backlog ?? []).filter((e) => e.bot === this.selected);
+    if (!entries.length) return div();
+    const queued = entries.filter((e) => e.status === "queued");
+    const candidates = entries.filter((e) => e.status === "candidate");
+    const top = queued.length ? Math.min(...queued.map((e) => e.rank)) : 0;
+    const counts = [queued.length && `${queued.length} queued`, candidates.length && `${candidates.length} to triage`]
+      .filter(Boolean).join(" · ");
+    const link = (id, label, tip, e, args) => div().id(id).flex_none().text_size(10.5).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.text_color(t.foreground)).tooltip(tip)
+      .on_click((_e, cx) => this.run(cx, e.daemon, ["backlog", ...args])).child(label);
+    const row = (e, n) => {
+      const first = e.status === "queued" && n === 0;
+      return h_flex().id(`bl-${e.key}`).gap(6).items_center().flex_shrink_0()
+        .child(div().flex_none().w(14).text_size(11).text_color(e.status === "queued" ? t.muted : t.dim)
+          .child(e.status === "queued" ? String(n + 1) : "?"))
+        .child(div().flex_1().min_w(0).text_size(11.5).truncate()
+          .text_color(e.status === "queued" ? t.foreground : t.muted)
+          .tooltip([e.url, e.reason && `why: ${e.reason}`, `entry #${e.id} · rank ${e.rank}`].filter(Boolean).join("\n"))
+          .child(e.title))
+        .when(e.status === "queued" && !first, (el) => el.child(link(`bl-top-${e.key}`, "Top", "Run it next",
+          e, ["rank", String(e.id), String(top - 1)])))
+        .when(e.status === "candidate", (el) => el.child(link(`bl-keep-${e.key}`, "Keep", "Queue it",
+          e, ["keep", String(e.id), "--reason", "kept from the panel"])))
+        .child(link(`bl-drop-${e.key}`, "Drop", "Take it off the backlog", e,
+          ["drop", String(e.id), "--reason", "dropped from the panel"]));
+    };
+    const shown = [...queued, ...candidates].slice(0, BACKLOG_ROWS);
+    const more = entries.length - shown.length;
+    return v_flex().px(12).py(8).gap(4).flex_shrink_0()
+      .child(h_flex().gap(6).child(div().text_size(11).text_color(t.dim).child("BACKLOG"))
+        .child(div().text_size(11).text_color(t.dim).child(counts)))
+      .children(shown.map((e) => row(e, queued.indexOf(e))))
+      .when(more > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim)
+        .child(`+${more} more · herdr-bots backlog list --bot ${entries[0].botName}`)));
   }
 
   renderInput(t) {

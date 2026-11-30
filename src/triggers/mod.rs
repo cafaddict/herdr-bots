@@ -162,6 +162,7 @@ mod tests {
             schedule: vec![],
             github: None,
             linear: None,
+            backlog: None,
             allow_authors: vec![],
         }
     }
