@@ -53,8 +53,9 @@ else
 fi
 
 # Herdr's own layouts and mods are read-only, so Bots lives in copies: a layout (`main-bots`,
-# made once from `main`; or your own layout named in HERDR_BOTS_LAYOUT) and mod `tabs-bots`
-# (re-copied each run). See mod/setup_layout.py.
+# made once from `main`; or your own layout named in HERDR_BOTS_LAYOUT) and a copy of Herdr's
+# title bar, `tabs-bots` or `sheet-tabs-bots` (re-copied each run). A title bar that is already
+# someone's copy gets the Bots button in place instead. See mod/setup_layout.py.
 if [ -d "$app_home" ] && have_app && command -v python3 >/dev/null 2>&1; then
   layout="$app_home/layouts/$layout_name.json"
   if [ ! -f "$layout" ]; then
@@ -64,7 +65,7 @@ if [ -d "$app_home" ] && have_app && command -v python3 >/dev/null 2>&1; then
   echo "==> adding Bots to $layout_name (sidebar list, Bots button and right-panel chat)"
   python3 "$here/mod/setup_layout.py" "$app_home" "$layout_name"
   app do layout.switch "{\"name\":\"$layout_name\"}" >/dev/null || true
-  # Herdr may dock the new tabs-bots folder into the layout a moment after it appears; run the
+  # Herdr may dock the new title bar copy into the layout a moment after it appears; run the
   # (idempotent) setup again to take that stray block back out.
   sleep 2
   python3 "$here/mod/setup_layout.py" "$app_home" "$layout_name"

@@ -1,0 +1,3 @@
+main.json and sheet-tabs-main.js are Herdr 0.1.20's layouts/main.json and mods/sheet-tabs/main.js,
+unchanged, from the Herdr app (https://herdr.dev), licensed under the Apache License 2.0
+(http://www.apache.org/licenses/LICENSE-2.0). tests/test_setup_layout.py patches copies of them.
