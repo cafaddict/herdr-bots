@@ -135,6 +135,23 @@ class SetupLayout(unittest.TestCase):
         self.assertEqual(main.count(f"+ {S.LABEL_PX};"), 1)
         self.assertIn('"notes", "bots-chat"];', main)
 
+    def test_a_copy_with_one_panel_menu_gets_no_button_but_remembers_the_chat(self):
+        theirs = self.app / "mods" / "sheet-tabs-mine"
+        shutil.copytree(self.stock, theirs)
+        source = (theirs / "main.js").read_text().replace(
+            S.SHEET_ANCHOR, '.when(panelIcons, el => el.child(h_flex().id("panel-menu").child("Panels")))')
+        (theirs / "main.js").write_text(source)
+        self.set_title_bar("sheet-tabs-mine")
+        self.assertEqual(self.run_script(), "")
+        main = (theirs / "main.js").read_text()
+        self.assertNotIn(S.MARK, main)
+        self.assertEqual(S.PANEL_WIDTHS.search(main).group(0), S.PANEL_WIDTHS.search(source).group(0))
+        self.assertIn(f'[...({S.ENABLED_BASE}), "bots-chat"];', main)
+        self.assertEqual(S.find(self.doc(), "bots-chat")["content"], {"mod": "bots", "props": {"chat": True}})
+        before = self.files()
+        self.run_script()
+        self.assertEqual(self.files(), before)
+
     def test_without_herdrs_title_bar_it_says_why_and_still_adds_the_blocks(self):
         shutil.rmtree(self.stock)
         said = self.run_script()

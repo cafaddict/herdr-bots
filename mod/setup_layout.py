@@ -50,6 +50,10 @@ SHEET_BUTTON = f'.when(panelIcons, el => el.child(panelButton("{PANEL}", "Bots",
 PANEL_WIDTHS = re.compile(r"^(\s*const panelWidths = )(.+);$", re.M)
 ICON_WIDTHS = re.compile(r"^(\s*const iconWidths = )(.+);$", re.M)
 LABEL_PX, ICON_PX = 64, 32
+# A title bar copy can gather its panel buttons into one button with a menu (the button's id is
+# "panel-menu"). The menu lists the panels of `enabled` the layout has, the bot chat among them,
+# so that title bar needs no Bots button of its own.
+MENU_MARK = 'id("panel-menu")'
 
 
 def note(message: str) -> None:
@@ -73,8 +77,9 @@ def mod_of(node):
 
 
 def add_button(source: str):
-    """(source, "added" | "already" | "missing"): the Bots button right after Changes."""
-    if MARK in source:
+    """(source, "added" | "already" | "missing"): the Bots button right after Changes, or "already"
+    when the title bar has it or lists the panels in one menu."""
+    if MARK in source or MENU_MARK in source:
         return source, "already"
     # The sheet anchor first: the classic button is part of the sheet one.
     if source.count(SHEET_ANCHOR) == 1:
