@@ -45,7 +45,9 @@ git clone https://github.com/cafaddict/herdr-bots && cd herdr-bots
      `tabs-bots`, or `sheet-tabs-bots` for the layout of Herdr 0.1.19 and later. `install.sh`
      makes a fresh copy every time it runs, so rerun it after Herdr updates. If the layout's
      title bar is already some other copy (yours, or another tool's), the button is added to
-     that copy in place, once, and the layout keeps it. See `mod/setup_layout.py`.
+     that copy in place, once, and the layout keeps it. A copy that gathers its panel buttons
+     into one menu (a button with id `panel-menu`) gets no Bots button: its menu lists Bots.
+     See `mod/setup_layout.py`.
    - **+** in the sidebar header makes a new bot. In the Bots panel, **‹ Bots** goes back to
      the list of bots, which has **+ New bot**.
    `main-bots` is your layout now: Herdr updates to `main` don't reach it. To go back, run
