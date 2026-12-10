@@ -4,6 +4,8 @@
 # `rm` moves one to $FAKE_HC_DIR/.removed/<name>/.
 # A "turn" (send --wait) answers at once: it writes "fake reply" to the outbox file the
 # message names, the way a real bot following HERDR-BOTS.md would.
+# "LOSTME" in the text: it went in but the agent stays idle (a dialog took the keys), so waits
+# only check in. "HANGME": the turn keeps working until `interrupt`, which leaves `interrupted`.
 set -eu
 dir=${FAKE_HC_DIR:?}
 mkdir -p "$dir"
@@ -34,10 +36,28 @@ case "$cmd" in
       echo '{"error":{"kind":"not_found","message":"no terminal"}}' >&2; exit 3
     fi ;;
   wait)
-    echo '{"ended":true,"reason":"idle","status":"idle","exit_code":null}' ;;
+    if [ -e "$t/hang" ]; then
+      sleep 0.1
+      echo '{"ended":false,"reason":"timeout","status":"working","exit_code":null}'
+    elif [ -e "$t/lost" ]; then
+      echo '{"ended":false,"reason":"timeout","status":"idle","exit_code":null}'
+    else
+      echo '{"ended":true,"reason":"idle","status":"idle","exit_code":null}'
+    fi ;;
   send)
     text=$rest
     printf '%s\n' "$text" >> "$t/log"
+    rm -f "$t/lost"
+    if printf '%s' "$text" | grep -q LOSTME; then
+      : > "$t/lost"
+      echo '{"started":false,"status":"idle","turn":1,"wait":{"ended":false,"reason":"not_started","status":"idle","exit_code":null}}'
+      exit 0
+    fi
+    if printf '%s' "$text" | grep -q HANGME; then
+      : > "$t/hang"
+      echo '{"started":true,"status":"working","turn":1,"wait":{"ended":false,"reason":"timeout","status":"working","exit_code":null}}'
+      exit 0
+    fi
     n=$(printf '%s' "$text" | sed -n 's/.*outbox\/\([0-9][0-9]*\)\.md.*/\1/p' | tail -n 1)
     # "ASKME" makes the fake bot ask its owner first, like a bot following HERDR-BOTS.md.
     if [ -n "$n" ] && printf '%s' "$text" | grep -q ASKME && ! printf '%s' "$text" | grep -q '\[answer\]'; then
@@ -60,6 +80,8 @@ case "$cmd" in
       done
     fi
     echo '{}' ;;
-  interrupt) echo '{}' ;;
+  interrupt)
+    if [ -e "$t/hang" ]; then rm -f "$t/hang"; : > "$t/interrupted"; fi
+    echo '{}' ;;
   *) echo "{\"error\":{\"kind\":\"unsupported\",\"message\":\"$cmd\"}}"; exit 2 ;;
 esac

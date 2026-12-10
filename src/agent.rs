@@ -11,6 +11,10 @@ const WAIT_SECS: u64 = 300;
 const READY_CHECKINS: u32 = 18; // x 10 s
 /// Pause after pressing the trust keys before looking at the screen again.
 const TRUST_REDRAW: std::time::Duration = std::time::Duration::from_secs(1);
+/// Check-ins after a send that hc reports as `not_started`, before deciding the message never
+/// reached the agent (a dialog took the keys, say). hc's advice is to look before deciding.
+const START_CHECKINS: u32 = 6;
+const START_CHECKIN_SECS: u64 = 10;
 
 /// The command line for an interactive agent session (never a one-shot print mode: hc's rule,
 /// so a person can attach and take over).
@@ -60,6 +64,8 @@ pub enum TurnEnd {
     Blocked,
     Exited(Option<i32>),
     Failed,
+    /// The text went in but the agent stayed idle: something on its screen took the keys.
+    NotStarted,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -215,23 +221,67 @@ fn first_start_dialog(screen: &str) -> Option<Dialog> {
 }
 
 /// Sends `text` and waits until the turn it starts is over, however long that takes.
-pub async fn drive_turn(hc: &Hc, name: &str, text: &str) -> Result<TurnEnd, HcError> {
+///
+/// `still_wanted` is asked at every check-in. Once it says no and the agent isn't working, the
+/// wait ends: the item was canceled or answered elsewhere while no turn end was coming.
+pub async fn drive_turn(
+    hc: &Hc,
+    name: &str,
+    text: &str,
+    still_wanted: impl Fn() -> bool,
+) -> Result<TurnEnd, HcError> {
     let mut outcome = hc.send_wait(name, text, WAIT_SECS).await?;
+    if outcome.reason.as_deref() == Some("not_started") {
+        match confirm_started(hc, name).await? {
+            Some(next) => outcome = next,
+            None => return Ok(TurnEnd::NotStarted),
+        }
+    }
     loop {
-        if let Some(end) = classify(&outcome) {
+        if let Some(end) = classify(&outcome, still_wanted()) {
             return Ok(end);
         }
         outcome = hc.wait(name, WAIT_SECS).await?;
     }
 }
 
+/// Watches an agent that didn't start working when the text went in. `None` when it stayed idle
+/// through every check-in: the message never started a turn, and a plain wait would follow that
+/// turn forever.
+async fn confirm_started(hc: &Hc, name: &str) -> Result<Option<WaitOutcome>, HcError> {
+    for _ in 0..START_CHECKINS {
+        let w = hc.wait(name, START_CHECKIN_SECS).await?;
+        if start_check(&w) == StartCheck::Going {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartCheck {
+    /// It started late, ended, blocked, exited, or can't tell: the usual wait takes over.
+    Going,
+    StillIdle,
+}
+
+fn start_check(w: &WaitOutcome) -> StartCheck {
+    let idle = matches!(w.status, Some(AgentStatus::Idle | AgentStatus::Done));
+    if w.is_checkin() && idle {
+        StartCheck::StillIdle
+    } else {
+        StartCheck::Going
+    }
+}
+
 /// `None` = still going, wait again.
-fn classify(w: &WaitOutcome) -> Option<TurnEnd> {
+fn classify(w: &WaitOutcome, still_wanted: bool) -> Option<TurnEnd> {
     if w.reason.as_deref() == Some("exit") {
         return Some(TurnEnd::Exited(w.exit_code));
     }
     if w.is_checkin() || w.reason.as_deref() == Some("not_started") {
-        return None;
+        let abandoned = !still_wanted && w.status != Some(AgentStatus::Working);
+        return abandoned.then_some(TurnEnd::Finished);
     }
     match w.status {
         Some(AgentStatus::Working) => None,
@@ -381,21 +431,66 @@ mod tests {
     #[test]
     fn classify_waits_through_checkins() {
         assert_eq!(
-            classify(&outcome(Some("timeout"), Some(AgentStatus::Working))),
+            classify(&outcome(Some("timeout"), Some(AgentStatus::Working)), true),
             None
         );
-        assert_eq!(classify(&outcome(Some("not_started"), None)), None);
         assert_eq!(
-            classify(&outcome(Some("done"), Some(AgentStatus::Done))),
+            classify(&outcome(Some("timeout"), Some(AgentStatus::Idle)), true),
+            None
+        );
+        assert_eq!(classify(&outcome(Some("not_started"), None), true), None);
+        assert_eq!(
+            classify(&outcome(Some("done"), Some(AgentStatus::Done)), true),
             Some(TurnEnd::Finished)
         );
         assert_eq!(
-            classify(&outcome(Some("blocked"), Some(AgentStatus::Blocked))),
+            classify(&outcome(Some("blocked"), Some(AgentStatus::Blocked)), true),
             Some(TurnEnd::Blocked)
         );
         assert_eq!(
-            classify(&outcome(Some("exit"), None)),
+            classify(&outcome(Some("exit"), None), true),
             Some(TurnEnd::Exited(None))
         );
+    }
+
+    #[test]
+    fn an_unwanted_item_stops_waiting_once_the_agent_is_not_working() {
+        assert_eq!(
+            classify(&outcome(Some("timeout"), Some(AgentStatus::Idle)), false),
+            Some(TurnEnd::Finished)
+        );
+        assert_eq!(
+            classify(&outcome(Some("timeout"), None), false),
+            Some(TurnEnd::Finished)
+        );
+        assert_eq!(
+            classify(&outcome(Some("timeout"), Some(AgentStatus::Working)), false),
+            None
+        );
+        assert_eq!(
+            classify(&outcome(Some("blocked"), Some(AgentStatus::Blocked)), false),
+            Some(TurnEnd::Blocked)
+        );
+    }
+
+    #[test]
+    fn a_send_that_never_started_is_watched_until_the_agent_moves() {
+        let idle = [
+            outcome(Some("timeout"), Some(AgentStatus::Idle)),
+            outcome(Some("timeout"), Some(AgentStatus::Done)),
+        ];
+        for w in &idle {
+            assert_eq!(start_check(w), StartCheck::StillIdle, "{w:?}");
+        }
+        let going = [
+            outcome(Some("timeout"), Some(AgentStatus::Working)),
+            outcome(Some("timeout"), None),
+            outcome(Some("status"), Some(AgentStatus::Done)),
+            outcome(Some("status"), Some(AgentStatus::Blocked)),
+            outcome(Some("exit"), None),
+        ];
+        for w in &going {
+            assert_eq!(start_check(w), StartCheck::Going, "{w:?}");
+        }
     }
 }

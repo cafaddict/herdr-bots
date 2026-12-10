@@ -40,6 +40,8 @@ pub struct App {
     bots: RwLock<Bots>,
     bot_errors: RwLock<BTreeMap<String, String>>,
     actors: Mutex<HashMap<String, mpsc::UnboundedSender<Turn>>>,
+    /// The item each bot's actor is running a turn on right now.
+    running: Mutex<HashMap<String, i64>>,
     /// Pinged on every change; the snapshot writer and the scheduler listen.
     pub changed: Notify,
     pub bots_changed: Notify,
@@ -61,6 +63,7 @@ impl App {
             bots: RwLock::default(),
             bot_errors: RwLock::default(),
             actors: Mutex::default(),
+            running: Mutex::default(),
             changed: Notify::new(),
             bots_changed: Notify::new(),
             backlog_wake: Notify::new(),
@@ -170,6 +173,27 @@ impl App {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(bot)
+    }
+
+    /// Records that `bot`'s actor is running a turn on `item` until the guard drops.
+    pub fn mark_running(&self, bot: &str, item: i64) -> RunningGuard<'_> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(bot.into(), item);
+        RunningGuard {
+            app: self,
+            bot: bot.into(),
+            item,
+        }
+    }
+
+    pub fn is_running(&self, bot: &str, item: i64) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(bot)
+            == Some(&item)
     }
 
     /// Queues a turn for the item's bot. Dropped silently if the bot is gone (its item stays
@@ -304,6 +328,25 @@ fn snapshot_backlog(entries: &[crate::store::BacklogEntry]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+pub struct RunningGuard<'a> {
+    app: &'a App,
+    bot: String,
+    item: i64,
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        let mut running = self
+            .app
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if running.get(&self.bot) == Some(&self.item) {
+            running.remove(&self.bot);
+        }
+    }
 }
 
 pub fn terminal_name(bot: &str) -> String {

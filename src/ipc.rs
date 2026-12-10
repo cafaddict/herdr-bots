@@ -238,6 +238,9 @@ async fn handle(app: &Arc<App>, req: Request) -> anyhow::Result<Value> {
         }
         Request::Cancel { item } => {
             let item = app.store().transition(item, Status::Canceled, "by hand")?;
+            if app.is_running(&item.bot, item.id) {
+                let _ = app.hc.interrupt(&terminal_name(&item.bot)).await;
+            }
             backlog::promote_if_idle(app, &item.bot);
             Ok(serde_json::to_value(item)?)
         }

@@ -189,6 +189,65 @@ fn needs_you_then_answer_reruns_the_item() {
 }
 
 #[test]
+fn a_message_that_never_starts_a_turn_asks_me_and_frees_the_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Daemon::start(tmp.path());
+    d.cli(&["new", "ops"]).unwrap();
+    d.until("bot loaded", || {
+        !d.status()["bots"].as_array().unwrap().is_empty()
+    });
+    let ask = |text: &str| {
+        let filed: Value = serde_json::from_str(&d.cli(&["ask", "ops", text]).unwrap()).unwrap();
+        filed["id"].as_i64().unwrap()
+    };
+
+    let lost = ask("LOSTME tracker logs");
+    let next = ask("are you on it?");
+    d.until("lost item asks me", || {
+        d.item(lost)["status"] == "needs_you"
+    });
+    assert!(
+        d.item(lost)["question"]
+            .as_str()
+            .unwrap()
+            .contains("never started a turn")
+    );
+    d.until("next item done", || d.item(next)["status"] == "done");
+}
+
+#[test]
+fn cancel_interrupts_the_running_turn_and_frees_the_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Daemon::start(tmp.path());
+    d.cli(&["new", "ops"]).unwrap();
+    d.until("bot loaded", || {
+        !d.status()["bots"].as_array().unwrap().is_empty()
+    });
+    let ask = |text: &str| {
+        let filed: Value = serde_json::from_str(&d.cli(&["ask", "ops", text]).unwrap()).unwrap();
+        filed["id"].as_i64().unwrap()
+    };
+
+    let hung = ask("HANGME long job");
+    let next = ask("are you on it?");
+    let log = d.fake.join("bot-ops/log");
+    d.until("hung turn sent", || {
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("HANGME"))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        d.item(next)["status"],
+        "planned",
+        "queued behind the hung turn"
+    );
+
+    d.cli(&["cancel", &hung.to_string()]).unwrap();
+    assert!(d.fake.join("bot-ops/interrupted").exists());
+    d.until("next item done", || d.item(next)["status"] == "done");
+    assert_eq!(d.item(hung)["status"], "canceled");
+}
+
+#[test]
 fn every_schedule_files_items() {
     let tmp = tempfile::tempdir().unwrap();
     let d = Daemon::start(tmp.path());

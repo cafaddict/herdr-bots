@@ -185,6 +185,10 @@ shows up as an error in the panel and in `herdr-bots status` instead of stopping
    - Claude's one-time "bypass permissions" consent is not answered for you. It becomes a
      `needs_you` item: open the bot from the panel and answer it there.
 3. The daemon pastes in the item and waits for the turn to end, using `hc send --wait`.
+   - If the agent is still idle a minute after the paste, something on its screen took the keys
+     (a model or usage-limit prompt, say). The item becomes `needs_you`: clear the screen from
+     the panel, then reply to send it again. The bot's next items go on in the meantime.
+   - Canceling the item that is running interrupts its turn, so the bot moves on to its next item.
 4. The bot ends its turn in one of three ways:
    - It writes its answer to `outbox/<n>.md`, and the item becomes `done`.
    - It runs `herdr-bots needs-you <n> "question"`. You answer in the panel, and the item runs again.

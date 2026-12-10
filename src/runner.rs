@@ -98,10 +98,17 @@ async fn run_turn(app: &App, bot_id: &str, turn: &Turn) -> anyhow::Result<()> {
     let outbox = app.paths.outbox(bot_id, item.id);
     let _ = std::fs::remove_file(&outbox); // only this turn's answer counts
     let answers = app.store().answers(item.id)?;
+    let _running = app.mark_running(bot_id, item.id);
+    let still_working = || {
+        app.store()
+            .item(item.id)
+            .is_ok_and(|i| i.status == Status::Working)
+    };
     let end = drive_turn(
         &app.hc,
         &name,
         &templates::turn_message(&item, &answers, turn.note.as_deref()),
+        still_working,
     )
     .await?;
     finish_turn(app, &item, &name, &end, &outbox).await
@@ -153,6 +160,14 @@ async fn finish_turn(
             store.ask(
                 item.id,
                 "The bot's agent reported an error. Check its terminal, then reply to retry.",
+            )?;
+        }
+        TurnEnd::NotStarted => {
+            store.ask(
+                item.id,
+                "The message never started a turn: the bot's agent stayed idle after it was \
+                 pasted in. Its terminal may be showing a dialog or prompt. Open the bot from the \
+                 panel, clear it, then reply here to send it again.",
             )?;
         }
     }

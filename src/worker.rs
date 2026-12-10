@@ -131,7 +131,7 @@ async fn run(app: &App, w: &Worker, argv: &[String], spec: &str) -> anyhow::Resu
     ];
     match ensure_agent(&app.hc, &w.name, Path::new(&w.worktree), &labels, argv).await? {
         Readiness::Blocked => Ok(TurnEnd::Blocked),
-        Readiness::Ready => Ok(drive_turn(&app.hc, &w.name, spec).await?),
+        Readiness::Ready => Ok(drive_turn(&app.hc, &w.name, spec, || true).await?),
     }
 }
 
@@ -156,6 +156,10 @@ async fn report_back(app: &App, w: &Worker, end: anyhow::Result<TurnEnd>) {
         ),
         Ok(TurnEnd::Exited(_)) => ("failed", "exited"),
         Ok(TurnEnd::Failed) => ("failed", "reported an error"),
+        Ok(TurnEnd::NotStarted) => (
+            "failed",
+            "never started its turn (its terminal may be showing a dialog)",
+        ),
         Err(e) => {
             warn!(worker = w.name, "worker failed: {e:#}");
             (
@@ -345,6 +349,7 @@ mod tests {
         assert!(should_clean_up(&Ok(TurnEnd::Exited(Some(0)))));
         assert!(should_clean_up(&Ok(TurnEnd::Failed)));
         assert!(!should_clean_up(&Ok(TurnEnd::Blocked)));
+        assert!(!should_clean_up(&Ok(TurnEnd::NotStarted)));
         assert!(!should_clean_up(&Err(anyhow::anyhow!("hc unreachable"))));
     }
 
