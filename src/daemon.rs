@@ -89,6 +89,7 @@ async fn scheduler(app: Arc<App>) {
         if Local::now() < at {
             continue; // woke early (clock change); recompute
         }
+        // `Store::supersede_stalled` reads the `schedule:<index>:` part to find runs of one entry.
         let key = format!("schedule:{index}:{}", at.to_rfc3339());
         let title: String = prompt
             .lines()

@@ -11,6 +11,11 @@ use crate::app::{App, Turn, terminal_name};
 use crate::store::{Item, Status};
 use crate::{backlog, templates};
 
+/// How the needs-you question starts when the agent's turn ended in an error.
+const AGENT_ERROR: &str = "The bot's agent reported an error";
+/// How the needs-you question starts when the pasted message never started a turn.
+const NOT_STARTED: &str = "The message never started a turn";
+
 /// Starts the bot's actor if it has none, and queues its planned items.
 pub fn ensure_actor(app: &Arc<App>, bot: &str) {
     let store = app.store();
@@ -157,19 +162,105 @@ async fn finish_turn(
             )?;
         }
         TurnEnd::Failed => {
+            let cause = limit_line(&reply)
+                .map(|line| format!(" ({line})"))
+                .unwrap_or_default();
             store.ask(
                 item.id,
-                "The bot's agent reported an error. Check its terminal, then reply to retry.",
+                &format!("{AGENT_ERROR}{cause}. Check its terminal, then reply to retry."),
             )?;
         }
         TurnEnd::NotStarted => {
             store.ask(
                 item.id,
-                "The message never started a turn: the bot's agent stayed idle after it was \
-                 pasted in. Its terminal may be showing a dialog or prompt. Open the bot from the \
-                 panel, clear it, then reply here to send it again.",
+                &format!(
+                    "{NOT_STARTED}: the bot's agent stayed idle after it was pasted in. Its \
+                     terminal may be showing a dialog or prompt. Open the bot from the panel, \
+                     clear it, then reply here to send it again."
+                ),
             )?;
         }
     }
+    // A later run of the same schedule did (or retried) the work of the runs that never ran, so
+    // at most one stalled run waits on me, and none once a run gets through.
+    if item.source == "schedule"
+        && matches!(
+            end,
+            TurnEnd::Finished | TurnEnd::Failed | TurnEnd::NotStarted
+        )
+    {
+        let closed = store.supersede_stalled(item, &[AGENT_ERROR, NOT_STARTED])?;
+        if !closed.is_empty() {
+            info!(
+                bot = item.bot,
+                item = item.id,
+                ?closed,
+                "superseded stalled schedule runs"
+            );
+        }
+    }
     Ok(())
+}
+
+/// The usage-limit message on an agent's screen, if it shows one: the last line that names a
+/// limit and says it was hit or reached, or when it resets.
+fn limit_line(screen: &str) -> Option<String> {
+    const MAX_CHARS: usize = 160;
+    const SAYS_HIT: [&str; 4] = ["hit your", "reached", "resets", "try again"];
+    screen.lines().rev().find_map(|line| {
+        let lower = line.to_lowercase();
+        if !lower.contains("limit") || !SAYS_HIT.iter().any(|w| lower.contains(w)) {
+            return None;
+        }
+        let text = line
+            .trim_start_matches(|c: char| c.is_whitespace() || "⎿⚠●■".contains(c))
+            .trim_end();
+        Some(text.chars().take(MAX_CHARS).collect())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::limit_line;
+
+    #[test]
+    fn limit_line_finds_the_usage_limit_message() {
+        let status_bar = "  ⏳ 5h 100%  7d 74%\n  ⏵⏵ auto mode on (shift+tab to cycle)\n\
+                          [hc] only its screen: it is error; history is not scrolled in this state";
+        let claude_reached = format!(
+            "  ⎿ \u{a0}You've hit your individual spend limit · your 5-hour limit resets 7pm \
+             (Asia/Seoul)\n\n  ⚠ Usage limit reached · limit resets 7pm\n    Continuing \
+             automatically at 7pm · Esc to cancel\n{status_bar}"
+        );
+        assert_eq!(
+            limit_line(&claude_reached).as_deref(),
+            Some("Usage limit reached · limit resets 7pm")
+        );
+        let claude_again = format!(
+            "● Usage limit reached again · set to continue automatically at 7pm\n  ⎿ \u{a0}You've \
+             hit your individual spend limit · your 5-hour limit resets 7pm (Asia/Seoul)\n\n❯\n\
+             {status_bar}"
+        );
+        assert_eq!(
+            limit_line(&claude_again).as_deref(),
+            Some(
+                "You've hit your individual spend limit · your 5-hour limit resets 7pm \
+                 (Asia/Seoul)"
+            )
+        );
+        let codex = "■ You've hit your usage limit. Upgrade to Pro or try again at 7:05 PM.\n› ";
+        assert_eq!(
+            limit_line(codex).as_deref(),
+            Some("You've hit your usage limit. Upgrade to Pro or try again at 7:05 PM.")
+        );
+        assert_eq!(limit_line(status_bar), None);
+        assert_eq!(
+            limit_line("the limit of the loop is 10\nreached the end"),
+            None
+        );
+        assert_eq!(
+            limit_line(&"limit reached ".repeat(40)).map(|l| l.chars().count()),
+            Some(160)
+        );
+    }
 }

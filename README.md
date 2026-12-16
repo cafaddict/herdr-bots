@@ -189,6 +189,12 @@ shows up as an error in the panel and in `herdr-bots status` instead of stopping
      (a model or usage-limit prompt, say). The item becomes `needs_you`: clear the screen from
      the panel, then reply to send it again. The bot's next items go on in the meantime.
    - Canceling the item that is running interrupts its turn, so the bot moves on to its next item.
+   - If the agent ends the turn with an error, the item becomes `needs_you`. When its screen shows
+     a usage-limit message ("Usage limit reached · limit resets 7pm"), the question quotes it.
+   - A scheduled item that became `needs_you` only because its turn never ran (an agent error or
+     a message that never started) is canceled as "superseded by #N" once a later run of the same
+     schedule ends. So a schedule that keeps hitting a usage limit leaves one such item, not one
+     per run, and none once a run gets through.
 4. The bot ends its turn in one of three ways:
    - It writes its answer to `outbox/<n>.md`, and the item becomes `done`.
    - It runs `herdr-bots needs-you <n> "question"`. You answer in the panel, and the item runs again.

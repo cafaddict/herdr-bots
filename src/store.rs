@@ -781,6 +781,46 @@ impl Store {
         )?)
     }
 
+    /// Cancels the bot's older items from `by`'s schedule entry that wait on me only because
+    /// their turn never ran (their question starts with one of `question_prefixes`): `by`, a
+    /// later run of the same schedule, did or retried the same work. Returns their ids.
+    pub fn supersede_stalled(
+        &self,
+        by: &Item,
+        question_prefixes: &[&str],
+    ) -> Result<Vec<i64>, StoreError> {
+        let Some(entry) = by.external_id.as_deref().and_then(schedule_entry) else {
+            return Ok(Vec::new());
+        };
+        let waiting: Vec<(i64, Option<String>, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, external_id, question FROM items
+                 WHERE bot = ?1 AND source = 'schedule' AND status = 'needs_you' AND id < ?2",
+            )?;
+            let rows = stmt.query_map(params![by.bot, by.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let stalled: Vec<i64> = waiting
+            .into_iter()
+            .filter(|(_, key, question)| {
+                key.as_deref().and_then(schedule_entry) == Some(entry)
+                    && question
+                        .as_deref()
+                        .is_some_and(|q| question_prefixes.iter().any(|p| q.starts_with(p)))
+            })
+            .map(|(id, ..)| id)
+            .collect();
+        let note = format!("superseded by #{} from the same schedule", by.id);
+        let tx = self.conn.unchecked_transaction()?;
+        for &id in &stalled {
+            self.transition(id, Status::Canceled, &note)?;
+        }
+        tx.commit()?;
+        Ok(stalled)
+    }
+
     pub fn backlog_entry(&self, id: i64) -> Result<BacklogEntry, StoreError> {
         self.conn
             .query_row(
@@ -1085,6 +1125,14 @@ impl Store {
     }
 }
 
+/// The `schedule:<index>:` part of a scheduled item's key `schedule:<index>:<time>`, which
+/// `daemon::scheduler` files: the schedule entry it came from.
+fn schedule_entry(key: &str) -> Option<&str> {
+    let index_and_time = key.strip_prefix("schedule:")?;
+    let end = "schedule:".len() + index_and_time.find(':')? + 1;
+    Some(&key[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,6 +1146,112 @@ mod tests {
             body: title,
             url: None,
         }
+    }
+
+    #[test]
+    fn supersede_closes_only_stalled_runs_of_the_same_schedule() {
+        let s = Store::open_in_memory().unwrap();
+        let file = |bot: &str, source: &str, key: Option<&str>| {
+            let new = NewItem {
+                bot,
+                source,
+                external_id: key,
+                title: "tick",
+                body: "tick",
+                url: None,
+            };
+            let id = s.add_item(&new).unwrap().unwrap().id;
+            s.transition(id, Status::Working, "turn").unwrap();
+            id
+        };
+        let stalled = |bot: &str, source: &str, key: Option<&str>, question: &str| {
+            let id = file(bot, source, key);
+            s.ask(id, question).unwrap();
+            id
+        };
+        let error = "The bot's agent reported an error (limit resets 7pm). Check its terminal.";
+        let lost = "The message never started a turn: its terminal may show a dialog.";
+        let prefixes = [
+            "The bot's agent reported an error",
+            "The message never started a turn",
+        ];
+
+        let failed = stalled(
+            "a",
+            "schedule",
+            Some("schedule:0:2026-12-15T18:43:00+09:00"),
+            error,
+        );
+        let never = stalled(
+            "a",
+            "schedule",
+            Some("schedule:0:2026-12-15T18:48:00+09:00"),
+            lost,
+        );
+        let other_entry = stalled(
+            "a",
+            "schedule",
+            Some("schedule:1:2026-12-15T18:48:00+09:00"),
+            error,
+        );
+        let chat = stalled("a", "chat", None, error);
+        let asked = stalled(
+            "a",
+            "schedule",
+            Some("schedule:0:2026-12-15T18:49:00+09:00"),
+            "which env?",
+        );
+        let other_bot = stalled(
+            "b",
+            "schedule",
+            Some("schedule:0:2026-12-15T18:50:00+09:00"),
+            error,
+        );
+        let by = s
+            .item(file(
+                "a",
+                "schedule",
+                Some("schedule:0:2026-12-15T18:53:00+09:00"),
+            ))
+            .unwrap();
+        let later = stalled(
+            "a",
+            "schedule",
+            Some("schedule:0:2026-12-15T18:58:00+09:00"),
+            error,
+        );
+
+        assert_eq!(
+            s.supersede_stalled(&by, &prefixes).unwrap(),
+            vec![failed, never]
+        );
+        for id in [failed, never] {
+            let item = s.item(id).unwrap();
+            assert_eq!(item.status, Status::Canceled);
+            let note: String = s
+                .conn
+                .query_row(
+                    "SELECT data FROM item_events WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                note,
+                format!("superseded by #{} from the same schedule", by.id)
+            );
+        }
+        for id in [other_entry, chat, asked, other_bot, later] {
+            assert_eq!(s.item(id).unwrap().status, Status::NeedsYou, "item {id}");
+        }
+        assert!(s.supersede_stalled(&by, &prefixes).unwrap().is_empty());
+
+        let not_scheduled = s.item(file("a", "chat", None)).unwrap();
+        assert!(
+            s.supersede_stalled(&not_scheduled, &prefixes)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
